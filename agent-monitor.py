@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """agent-monitor — live terminal dashboard for every local AI coding agent.
 
-Watches the transcripts and logs that Codex, Antigravity (agy) and ReClaude
+Watches the transcripts and logs that Codex, Antigravity (agy), Claude Code and ReClaude
 already write, and renders one row per agent (root session + subagents) with
 live state, throughput, context usage and cache hit rate.
 
@@ -36,6 +36,9 @@ from collections import Counter, deque
 from datetime import datetime, timezone
 
 CODEX_HOME = os.environ.get("CODEX_HOME", os.path.expanduser("~/.codex"))
+AGY_HOME = os.path.expanduser("~/.gemini/antigravity-cli")
+AGY_CONVERSATIONS = os.path.join(AGY_HOME, "conversations")
+AGY_SUMMARIES = os.path.join(AGY_HOME, "conversation_summaries.db")
 SEED_BYTES = 1_500_000
 SEED_OLD_BYTES = 192_000
 OLD_AFTER = 1800.0
@@ -1425,7 +1428,7 @@ class AgySession:
 
 
 class ClaudeSession:
-    """A ReClaude (Claude Code) session, read from its JSONL transcript."""
+    """A Claude Code or ReClaude session, read from its JSONL transcript."""
 
     def __init__(
         self,
@@ -1988,22 +1991,22 @@ def cached_lists(now: float):
     return _LIST_CACHE["codex"], _LIST_CACHE["claude"]
 
 
-CLAUDE_ROOTS: list[tuple[str, str]] = []  # only reclaude is monitored
-
-
 def claude_roots() -> list[tuple[str, str]]:
-    roots = list(CLAUDE_ROOTS)
+    roots = []
     for d in glob.glob(os.path.expanduser("~/.rec/claude/accounts/*/config")):
         roots.append(("reclaude", d))
     for d in glob.glob(os.path.expanduser("~/.rec/*/config")):
         if ("reclaude", d) not in roots:
             roots.append(("reclaude", d))
+    config = os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"
+    roots.append(("claude", os.path.abspath(os.path.expanduser(config))))
     seen: set[str] = set()
     out: list[tuple[str, str]] = []
     for provider, root in roots:
-        if root in seen or not os.path.isdir(root):
+        projects = os.path.realpath(os.path.join(root, "projects"))
+        if projects in seen or not os.path.isdir(projects):
             continue
-        seen.add(root)
+        seen.add(projects)
         out.append((provider, root))
     return out
 
@@ -2041,6 +2044,7 @@ def agent_procs() -> list[dict]:
             continue
         is_codex = "codex" in args
         is_claude = "claude" in args
+        is_reclaude = "reclaude" in args.split()[0] or "/.rec/" in args.split()[0]
         is_agy = bool(re.search(r"(^|/)agy(\s|$)", args))
         if not (is_codex or is_claude or is_agy):
             continue
@@ -2070,7 +2074,7 @@ def agent_procs() -> list[dict]:
             age = 0.0
         procs.append(
             {
-                "family": "agy" if is_agy else ("claude" if is_claude and not is_codex else "codex"),
+                "family": "agy" if is_agy else "codex" if is_codex else "reclaude" if is_reclaude else "claude",
                 "pid": pid,
                 "tty": tty,
                 "cwd": cwd,
@@ -2140,8 +2144,7 @@ class ProcessMap:
         by_cwd_sess: dict[tuple[str, str], list] = {}
         for s in roots:
             provider = getattr(s, "provider", "codex")
-            family = "codex" if provider == "codex" else ("agy" if provider == "agy" else "claude")
-            by_cwd_sess.setdefault((s.cwd or "", family), []).append(s)
+            by_cwd_sess.setdefault((s.cwd or "", provider), []).append(s)
 
         mapping: dict[str, dict] = {}
         for (cwd, family), sess_list in by_cwd_sess.items():
@@ -2944,19 +2947,22 @@ ROW_STEPS = (10, 20, 30, 50, 80, 120, 200, 320, 10 ** 6)
 RESUME_CMD = {
     "codex": "codex resume {id}",
     "agy": "agy --conversation {id}",
+    "claude": "claude --resume {id}",
     "reclaude": "reclaude cli --resume {id}",
 }
 
 HOST = os.uname().nodename.split(".")[0] if hasattr(os, "uname") else "local"
-PROVIDER_ORDER = ("codex", "agy", "reclaude")
+PROVIDER_ORDER = ("codex", "agy", "claude", "reclaude")
 PROVIDER_TAG = {
     "codex": ("cx", "p_codex"),
     "agy": ("ag", "p_agy"),
+    "claude": ("cc", "p_claude"),
     "reclaude": ("rc", "p_reclaude"),
 }
 PROVIDER_LABEL = {
     "codex": "codex",
     "agy": "antigravity",
+    "claude": "claude",
     "reclaude": "reclaude",
 }
 
@@ -4629,6 +4635,7 @@ _BIN_HINTS = {
     "codex": ("~/.nvm/versions/node/*/bin/codex", "~/.local/bin/codex", "/usr/local/bin/codex"),
     "agy": ("~/.local/bin/agy", "~/.local/agent-bin/agy"),
     "reclaude": ("~/.local/bin/reclaude",),
+    "claude": ("~/.local/bin/claude",),
 }
 
 
@@ -4654,8 +4661,8 @@ def resume_argv(s) -> list[str]:
         return [resolve_bin("codex"), "resume", sid]
     if provider == "agy":
         return [resolve_bin("agy"), "--conversation", sid]
-    if provider == "reclaude":
-        return [resolve_bin("reclaude"), "cli", "--resume", sid]
+    if provider == "claude":
+        return [resolve_bin("claude"), "--resume", sid]
     return [resolve_bin("reclaude"), "cli", "--resume", sid]
 
 
@@ -5150,7 +5157,7 @@ def curses_main(stdscr, m: Monitor, interval: float) -> None:
 def main() -> int:
     global G
     ap = argparse.ArgumentParser(
-        description="Live terminal dashboard for local AI coding agents (Codex, Antigravity, ReClaude)"
+        description="Live terminal dashboard for local AI coding agents (Codex, Antigravity, Claude Code, ReClaude)"
     )
     ap.add_argument("--once", action="store_true", help="print one snapshot and exit")
     ap.add_argument("--json", action="store_true", help="emit a JSON snapshot and exit")
@@ -5182,6 +5189,7 @@ def main() -> int:
                 payload.append(
                     {
                         "id": s.id,
+                        "provider": getattr(s, "provider", "codex"),
                         "parent": s.parent,
                         "kind": s.kind,
                         "name": s.name(),

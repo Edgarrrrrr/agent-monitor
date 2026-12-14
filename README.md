@@ -1,6 +1,11 @@
 # agent-monitor
 
-A single-file, read-only terminal dashboard for every AI coding agent running on your machine. `agent-monitor` watches the transcripts and logs that Codex CLI, Google Antigravity (`agy`), and ReClaude already write, and renders every root session and subagent on one screen: live state, tokens/s, context usage, cache hit rate, token burn, tool calls, and quota — plus one-key jump into the agent's tmux pane or resume in a new window. It uses only the Python standard library, never opens a network connection of its own, and never modifies agent state.
+> **Experimental Claude Code support — 尚未充分验证 (not fully validated).**
+> Synthetic transcripts passed basic checks for discovery, subagent grouping, and token counts.
+> Live Claude Code sessions and tmux resume still need end-to-end testing.
+> Claude Code subscription quotas are unavailable.
+
+A single-file, read-only terminal dashboard for every AI coding agent running on your machine. `agent-monitor` watches the transcripts and logs that Codex CLI, Google Antigravity (`agy`), Claude Code, and ReClaude already write, and renders every root session and subagent on one screen: live state, tokens/s, context usage, cache hit rate, token burn, tool calls, and quota — plus one-key jump into the agent's tmux pane or resume in a new window. It uses only the Python standard library, never opens a network connection of its own, and never modifies agent state.
 
 ```text
  AGENTS  macbook · 14:03:22 · 1.5s · show 5/23          codex 42%/7d · agy 18%/5h 61%/wk · reclaude 37%/wk
@@ -23,7 +28,7 @@ A single-file, read-only terminal dashboard for every AI coding agent running on
 
 ### Monitoring
 
-- **One screen, every provider.** Codex, Antigravity (`agy`), and ReClaude get their own section with agent count, running count, and aggregate cache hit rate.
+- **One screen, every provider.** Codex, Antigravity (`agy`), Claude Code, and ReClaude get their own section with agent count, running count, and aggregate cache hit rate.
 - **Per-agent rows.** Name or working directory, live state (`working`, `thinking`, `tool`, `quiet`, `done`, `idle`), model (with reasoning effort where the provider reports it), cache hit rate, context meter, cumulative output tokens, live tokens/s, a 5-minute trend sparkline, and age.
 - **Subagent trees.** Child agents are nested under their root and collapsed by default with a `+N` badge; expand one tree or all of them.
 - **Quota and burn.** Codex quota with reset time, credits/plan, recent burn rate (`%/h`) and projected time to cap; Antigravity's 5-hour and weekly windows; ReClaude's weekly usage.
@@ -50,7 +55,7 @@ A single-file, read-only terminal dashboard for every AI coding agent running on
 ### Integration
 
 - **tmux jump.** `Enter` jumps to the agent's mapped pane; `b` switches back to the monitor's pane. The status hint shows the prefix and `Shift-Tab` return sequence.
-- **Resume in a new window.** `o` opens the root agent in a fresh tmux window (session `agents`) in its recorded working directory, using the provider's own resume command (`codex resume <id>`, `agy --conversation <id>`, or `reclaude cli --resume <id>`).
+- **Resume in a new window.** `o` opens the root agent in a fresh tmux window (session `agents`) in its recorded working directory, using the provider's own resume command (`codex resume <id>`, `agy --conversation <id>`, `claude --resume <id>`, or `reclaude cli --resume <id>`).
 - **Headless-aware.** Agents running without a pane (`codex exec`, detached sessions, or agents driven by another agent) are labelled as such; the monitor shows the resume command instead of pretending it can attach.
 - **Scriptable snapshots.** `--once` prints a width/height-controlled text dashboard, `--json` emits a machine-readable array, and `--ascii` replaces Unicode glyphs for limited terminals.
 
@@ -60,9 +65,10 @@ A single-file, read-only terminal dashboard for every AI coding agent running on
 | --- | --- | --- |
 | **Codex CLI** | `$CODEX_HOME/sessions/**/rollout-*.jsonl` (default `~/.codex`), plus `archived_sessions/**/rollout-*.jsonl` | `session_meta` (session id, parent thread, agent path, cwd), `turn_context` (model, effort, sandbox, approval policy), `token_usage_record` (thread and turn token usage), and `event_msg` records: `task_started`/`task_complete`, `token_count` (total/last usage, `model_context_window`, `rate_limits`), `item_completed` (commands, tool calls, reasoning, replies, subagent activity) |
 | **Google Antigravity** (`agy`) | `~/.gemini/antigravity-cli/conversations/*.db` and `conversation_summaries.db`, opened read-only | `steps` rows (`step_type`, protobuf `metadata`, protobuf `step_payload`, status, errors), including user/model/tool/checkpoint steps; token counts and timestamps from the protobuf metadata; conversation title, cwd, parent, and nesting depth from `conversation_summaries`; model from `gen_metadata`; running state from an open conversation database (Linux) or very recent writes |
+| **Claude Code** (experimental) | `~/.claude/projects/**/*.jsonl` or `$CLAUDE_CONFIG_DIR/projects/**/*.jsonl` | Uses the same transcript parser as ReClaude. Look for `claude` in the dashboard or the JSON `provider` field. |
 | **ReClaude** | `~/.rec/claude/accounts/*/config/projects/**/*.jsonl` (also `~/.rec/*/config`), Claude Code transcript format | `assistant` message `usage` blocks (`input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `output_tokens`), `tool_use` blocks, `ai-title` / `agent-name` / `last-prompt` metadata, and subagent `.meta.json` plus the `/subagents/` path convention for parent links |
 
-Quota is sourced separately from the transcripts: Codex's newest `rate_limits` snapshot comes from a rollout; `agy usage --output-format json` and `reclaude org` are invoked periodically for the other two providers.
+Quota is sourced separately from the transcripts: Codex's newest `rate_limits` snapshot comes from a rollout; `agy usage --output-format json` and `reclaude org` are invoked periodically for Antigravity and ReClaude.
 
 ## Install & run
 
@@ -129,7 +135,7 @@ On a busy machine the first snapshot may be incomplete while the background scan
 | `z` / `Z` | Expand/collapse subagents for the selected root / for all roots |
 | `→` / `l`, `←` / `h` | Expand / collapse the selected root's subagents |
 | `+` / `=`, `-` / `_` | Show more / fewer root rows |
-| `t` | Cycle the provider filter: all → codex → antigravity → reclaude |
+| `t` | Cycle the provider filter: all → codex → antigravity → claude → reclaude |
 | `/` | Inline text filter; `Enter` applies, `Esc` clears |
 | `f` | Focus the selected root (hide the others); press again or `Esc` to clear |
 | `Esc` | Clear filter/focus, or close the stats/detail view |
