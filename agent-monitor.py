@@ -3084,7 +3084,35 @@ def table_header(cols, width: int) -> list[Line]:
     return [line.fit(width - 1).pad(width - 1, "dim"), rule.fit(width - 1)]
 
 
-def provider_section(prov: str, items, width: int) -> Line:
+def fair_shares(sizes: dict[str, int], budget: int) -> dict[str, int]:
+    """Divide rows evenly, redistributing any unused share to larger groups."""
+    remaining = max(0, budget)
+    shares = dict.fromkeys(sizes, 0)
+    for n, key in enumerate(sorted(sizes, key=sizes.get)):
+        shares[key] = min(sizes[key], remaining // (len(sizes) - n))
+        remaining -= shares[key]
+    return shares
+
+
+def limit_roots(rows, budget: int):
+    """Keep subtrees together when limiting the number of root sessions."""
+    sizes = Counter(getattr(s, "provider", "codex") for depth, s, _ in rows if depth == 0)
+    shares = fair_shares(sizes, budget)
+    kept = []
+    keep = True
+    for row in rows:
+        depth, session, _ = row
+        if depth == 0:
+            key = getattr(session, "provider", "codex")
+            keep = shares[key] > 0
+            if keep:
+                shares[key] -= 1
+        if keep:
+            kept.append(row)
+    return kept
+
+
+def provider_section(prov: str, items, width: int, start: int, count: int) -> Line:
     """Coloured divider that groups one provider's agents."""
     _, style = PROVIDER_TAG.get(prov, ("cx", "p_codex"))
     label = PROVIDER_LABEL.get(prov, prov)
@@ -3092,6 +3120,8 @@ def provider_section(prov: str, items, width: int) -> Line:
     prompt = sum(getattr(s, "prompt_tokens", 0) for _, _, s, _ in items)
     cached = sum(getattr(s, "cached_tokens", 0) for _, _, s, _ in items)
     stats = f"{len(items)} agent{'s' if len(items) != 1 else ''} · {running} running"
+    if count < len(items):
+        stats = f"{start + 1}-{start + count}/{len(items)} · {running} running"
     if prompt:
         stats += f" · cache {100.0 * cached / prompt:.0f}%"
     line = Line().add(f"{G.h * 2} ", style).add(label, style).add(" ", style)
@@ -3972,11 +4002,12 @@ def render(
     prov_filter: str = "",
     filter_text: str = "",
     focus_name: str = "",
-) -> tuple[list[Line], int]:
+    offsets: dict[str, int] | None = None,
+) -> tuple[list[Line], int, int]:
     width = max(60, width)
     out: list[Line] = []
     rows = rows or []
-    shown = visible_rows(rows, expand_all, expand_ids)
+    shown = visible_rows(rows, expand_all or bool(filter_text or focus_name), expand_ids)
     counts = child_counts(rows)
     if stats:
         all_sessions = list(m.sessions.values())
@@ -4105,7 +4136,10 @@ def render(
     if primary:
         bar, style = meter(used, 8)
         quota.add(bar, style)
-        quota.add(f" {used:.0f}%/{win_label}", "num")
+        codex_value = f"{used:.0f}%/{win_label}"
+        quota.add(" " + codex_value, "num")
+        with_bar = Line()
+        with_bar.spans.extend(quota.spans)
         quota.add(f" ⇢{clock(primary.get('resets_at'), '%m-%d')}", "dim")
         credits = (rl.get("credits") or {}).get("balance")
         if credits:
@@ -4125,38 +4159,69 @@ def render(
             quota.add("  flat", "ok")
     elif m.quota:
         ts_last, pct = sorted(m.quota.items())[-1]
-        quota.add(f"{pct:.0f}%/wk", "num")
+        codex_value = f"{pct:.0f}%/wk"
+        quota.add(codex_value, "num")
         quota.add(f" (as of {clock(ts_last, '%m-%d %H:%M')})", "dim")
     else:
-        quota.add("no data", "dim")
+        codex_value = "no data"
+        quota.add(codex_value, "dim")
 
+    # Give each provider its full value before adding bars and Codex metadata.
+    compact = Line().add(" codex ", "p_codex").add(codex_value, "num")
+    if (primary and m.usage_ts and now - m.usage_ts > 3600) or (not primary and m.quota):
+        compact.add(" (stale)", "warn")
+        if primary:
+            with_bar.add(" (stale)", "warn")
+    segments = [(with_bar if primary else compact, compact)]
     agy = m.probe.value
-    if not agy and m.probe.checked:
-        quota.add(f" {G.v} ", "dim")
-        quota.add("agy ", "p_agy")
-        quota.add("quota n/a (login)", "dim")
     if agy:
-        quota.add(f" {G.v} ", "dim")
-        quota.add("agy ", "p_agy")
-        five = agy.get("5h", 0.0)
-        week = agy.get("weekly", 0.0)
-        bar, style = meter(five, 6)
-        quota.add(bar, style)
-        quota.add(f" {five:.0f}%/5h", "num")
-        quota.add(f" · {week:.0f}%/wk", "dim")
+        full = Line().add("agy ", "p_agy")
+        small = Line().add("agy ", "p_agy")
+        for window, label in (("5h", "5h"), ("weekly", "wk")):
+            if window not in agy:
+                continue
+            if len(small.spans) > 1:
+                full.add(" · ", "dim")
+                small.add(" ", "dim")
+            value = f"{agy[window]:.0f}%/{label}"
+            full.add(*meter(agy[window], 6)).add(" " + value, "num")
+            small.add(value, "num")
+        segments.append((full, small))
+    elif m.probe.checked or "agy" in mix:
+        status = "quota n/a" if m.probe.checked else "…"
+        agy_line = Line().add("agy ", "p_agy").add(status, "dim")
+        segments.append((agy_line, agy_line))
 
     rec = m.rec_probe.value
     if rec:
-        quota.add(f" {G.v} ", "dim")
-        quota.add("reclaude ", "p_reclaude")
-        bar, style = meter(rec["used"], 8)
-        quota.add(bar, style)
-        quota.add(f" {rec['used']}%/wk", "num")
-    out.append(panel_row(quota, width))
+        value = f"{rec['used']}%/wk"
+        full = Line().add("reclaude ", "p_reclaude").add(*meter(rec["used"], 8)).add(" " + value, "num")
+        small = Line().add("reclaude ", "p_reclaude").add(value, "num")
+        segments.append((full, small))
+    elif "reclaude" in mix:
+        status = "quota n/a" if m.rec_probe.checked else "…"
+        rec_line = Line().add("reclaude ", "p_reclaude").add(status, "dim")
+        segments.append((rec_line, rec_line))
+
+    inner = width - 5
+    separator = f" {G.v} "
+    full_width = sum(full.width() for full, _ in segments) + 3 * (len(segments) - 1)
+    if full_width <= inner and full_width - segments[0][0].width() + quota.width() <= inner:
+        segments[0] = (quota, compact)
+    line = Line()
+    for full, small in segments:
+        part = full if full_width <= inner else small
+        if line.spans and line.width() + 3 + part.width() > inner:
+            out.append(panel_row(line, width))
+            line = Line()
+        if line.spans:
+            line.add(separator, "dim")
+        line.spans.extend(part.spans)
+    out.append(panel_row(line, width))
     out.append(panel_bottom(width))
     out.append(Line())
 
-    # ---- agent table (single scrolling viewport) --------------------------
+    # ---- agent table ------------------------------------------------------
     cols = columns(width)
     out.extend(table_header(cols, width))
 
@@ -4181,47 +4246,49 @@ def render(
         groups.setdefault(getattr(s, "provider", "codex"), []).append((i, depth, s, prefix))
     present = [p for p in PROVIDER_ORDER if p in groups] + [p for p in groups if p not in PROVIDER_ORDER]
 
-    items: list[tuple[str, object]] = []
+    # Reserve group headers and one row each before allocating the detail card.
+    available = max(0, height - len(out) - 2)  # footer and curses bottom row
+    if available < 2 * len(present) and shown:
+        # Drop optional table headings before hiding provider groups.
+        del out[-3:]
+        available = max(0, height - len(out) - 2)
+    if available < 2 * len(present) and shown:
+        # On very short terminals keep the selected group in view.
+        active = getattr(shown[selected][1], "provider", "codex")
+        capacity = max(1, available // 2)
+        start = max(0, present.index(active) - capacity + 1)
+        present = present[start:start + capacity]
+    # Keep six lines for the detail preview on small screens, up to twenty on tall ones.
+    preview = min(20, max(6, available - 12))
+    body_rows = min(available, max(available - preview, 2 * len(present)))
+    shares = fair_shares({p: len(groups[p]) for p in present}, body_rows - len(present))
+    if offsets is None:
+        offsets = {}
     for prov in present:
-        items.append(("hdr", prov))
-        for entry in groups[prov]:
-            items.append(("row", entry))
-
-    table_h = max(5, height - 29)
-    sel_pos = 0
-    for pos, (kind, payload) in enumerate(items):
-        if kind == "row" and payload[0] == selected:
-            sel_pos = pos
-            break
-    scroll = 0
-    if len(items) > table_h:
-        scroll = max(0, min(sel_pos - table_h + 1, len(items) - table_h))
-
-    above = sum(1 for kind, _ in items[:scroll] if kind == "row")
-    if above:
-        out.append(Line().add(f"   ↑ {above} above", "dim"))
-
-    for kind, payload in items[scroll : scroll + table_h]:
-        if kind == "hdr":
-            out.append(provider_section(payload, groups[payload], width))
-        else:
-            i, depth, s, prefix = payload
-            has_open = expand_all or getattr(s, "id", None) in (expand_ids or set())
+        entries = groups[prov]
+        count = shares[prov]
+        if not count:
+            continue
+        start = min(offsets.get(prov, 0), len(entries) - count)
+        for pos, entry in enumerate(entries):
+            if entry[0] == selected:
+                start = max(0, min(start, pos), pos - count + 1)
+                break
+        offsets[prov] = start
+        out.append(provider_section(prov, entries, width, start, count))
+        for i, depth, s, prefix in entries[start:start + count]:
+            has_open = expand_all or bool(filter_text or focus_name) or getattr(s, "id", None) in (expand_ids or set())
             kids = counts.get(getattr(s, "id", ""), 0) if (depth == 0 and not has_open) else 0
             line = agent_row(depth, s, prefix, cols, now, row_tag(s) if depth == 0 else "", kids).fit(width - 1)
-            line.pad(width - 1, "sel" if i == selected else "")
-            out.append(line)
-
-    below = sum(1 for kind, _ in items[scroll + table_h :] if kind == "row")
-    if below:
-        out.append(Line().add(f"   ↓ {below} below", "dim"))
+            if i == selected:
+                line.spans = [(text, "sel") for text, _ in line.spans]
+            out.append(line.pad(width - 1))
 
     if not shown:
         out.append(Line().add(f"  no agents in the last {fmt_window(m.window / 60)}", "dim"))
-    out.append(Line())
-
     # ---- detail card ------------------------------------------------------
-    if shown:
+    if shown and height - len(out) >= 6:
+        out.append(Line())
         s = shown[min(selected, len(shown) - 1)][1]
         proc = m.processes.get(s.id)
         pane = m.pane_for(s)
@@ -4754,6 +4821,7 @@ def curses_main(stdscr, m: Monitor, interval: float) -> None:
     frozen_at = 0.0
     rows: list = []
     shown: list = []
+    offsets: dict[str, int] = {}
 
     while True:
         now = time.time()
@@ -4773,29 +4841,10 @@ def curses_main(stdscr, m: Monitor, interval: float) -> None:
         rows = m.roots_and_rows(now)
         if prov_filter:
             rows = [r for r in rows if getattr(r[1], "provider", "codex") == prov_filter]
-        root_ids = [getattr(r[1], "id", None) for r in rows if r[0] == 0]
-        total_rows = len(root_ids)
-        if row_limit and total_rows > row_limit:
-            # spread the budget evenly so no provider disappears entirely
-            present = []
-            for r in rows:
-                if r[0] == 0:
-                    prov = getattr(r[1], "provider", "codex")
-                    if prov not in present:
-                        present.append(prov)
-            quota = max(1, row_limit // max(1, len(present)))
-            counts: dict[str, int] = {}
-            kept = []
-            skip = False
-            for item in rows:
-                if item[0] == 0:
-                    prov = getattr(item[1], "provider", "codex")
-                    counts[prov] = counts.get(prov, 0) + 1
-                    skip = counts[prov] > quota
-                if not skip:
-                    kept.append(item)
-            rows = kept
         rows = apply_view(rows, filter_text, focus_id)
+        total_rows = sum(1 for depth, _, _ in rows if depth == 0)
+        if row_limit and total_rows > row_limit:
+            rows = limit_roots(rows, row_limit)
         shown = visible_rows(rows, expand_all or bool(filter_text or focus_id), expand_ids)
         if selected_id:
             for pos, (_depth, cand, _prefix) in enumerate(shown):
@@ -4812,7 +4861,7 @@ def curses_main(stdscr, m: Monitor, interval: float) -> None:
         lines, _, effective_scroll = render(
             m, now, width, height, selected, rows, paused, interval, flash,
             expand_all, expand_ids, frozen_at, detail, detail_scroll, stats, stats_scroll, stats_span,
-            row_limit, total_rows, prov_filter, filter_text, focus_name,
+            row_limit, total_rows, prov_filter, filter_text, focus_name, offsets,
         )
         if stats:
             stats_scroll = effective_scroll
