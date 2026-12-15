@@ -744,6 +744,52 @@ class Session:
         return base or (self.id or "?")[:8]
 
 
+PROXY_KEYS = (
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+)
+
+
+def provider_env() -> dict[str, str]:
+    """Environment for provider CLI probes.
+
+    The monitor is sometimes started from a shell that lacks the proxy
+    variables the agent CLIs normally run with.  In that case borrow them from
+    a live agent process (agy / claude / codex / node) so quota probes can
+    reach the provider.
+    """
+    env = dict(os.environ)
+    if any(key in env for key in PROXY_KEYS):
+        return env
+    env = {k: v for k, v in env.items() if k not in PROXY_KEYS}
+    try:
+        pids = [pid for pid in os.listdir("/proc") if pid.isdigit()]
+    except OSError:
+        return env
+    for pid in pids:
+        try:
+            with open(f"/proc/{pid}/comm", "r", encoding="utf-8") as fh:
+                comm = fh.read().strip()
+            if comm not in ("agy", "claude", "codex", "node"):
+                continue
+            with open(f"/proc/{pid}/environ", "rb") as fh:
+                raw = fh.read()
+        except OSError:
+            continue
+        found: dict[str, str] = {}
+        for item in raw.split(b"\0"):
+            key, sep, value = item.partition(b"=")
+            if not sep:
+                continue
+            name = key.decode("utf-8", "ignore")
+            if name in PROXY_KEYS:
+                found[name] = value.decode("utf-8", "ignore")
+        if found:
+            env.update(found)
+            return env
+    return env
+
+
 class Probe:
     """Non-blocking periodic shell probe (used for provider quota)."""
 
@@ -798,6 +844,7 @@ class Probe:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
                     text=True,
+                    env=provider_env(),
                 )
             except OSError:
                 self.next_at = now + self.every
@@ -4128,7 +4175,7 @@ def render(
     if not agy and m.probe.checked:
         quota.add(f" {G.v} ", "dim")
         quota.add("agy ", "p_agy")
-        quota.add("quota n/a (login)", "dim")
+        quota.add("quota n/a (auth/network)", "dim")
     if agy:
         quota.add(f" {G.v} ", "dim")
         quota.add("agy ", "p_agy")
