@@ -748,24 +748,50 @@ PROXY_KEYS = (
     "http_proxy", "https_proxy", "all_proxy", "no_proxy",
     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
 )
+PROBE_ENV_FILE = os.path.expanduser("~/.config/agent-monitor/env")
 
 
-def provider_env() -> dict[str, str]:
-    """Environment for provider CLI probes.
+def _env_file_values() -> dict[str, str]:
+    """KEY=VALUE lines from ~/.config/agent-monitor/env (optional, `export` allowed)."""
+    out: dict[str, str] = {}
+    try:
+        with open(PROBE_ENV_FILE, "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[len("export "):].strip()
+                key, sep, value = line.partition("=")
+                if sep:
+                    out[key.strip()] = value.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return out
 
-    The monitor is sometimes started from a shell that lacks the proxy
-    variables the agent CLIs normally run with.  In that case borrow them from
-    a live agent process (agy / claude / codex / node) so quota probes can
-    reach the provider.
-    """
-    env = dict(os.environ)
-    if any(key in env for key in PROXY_KEYS):
-        return env
-    env = {k: v for k, v in env.items() if k not in PROXY_KEYS}
+
+def _tmux_environment() -> dict[str, str]:
+    """Proxy variables from tmux's global environment, when the monitor lacks them."""
+    out: dict[str, str] = {}
+    try:
+        raw = subprocess.run(
+            ["tmux", "show-environment", "-g"], capture_output=True, text=True, timeout=3
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return out
+    for line in raw.splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key.strip() in PROXY_KEYS:
+            out[key.strip()] = value.strip()
+    return out
+
+
+def _provider_process_proxies() -> dict[str, str]:
+    """Proxy variables borrowed from a running agent process (Linux /proc)."""
     try:
         pids = [pid for pid in os.listdir("/proc") if pid.isdigit()]
     except OSError:
-        return env
+        return {}
     for pid in pids:
         try:
             with open(f"/proc/{pid}/comm", "r", encoding="utf-8") as fh:
@@ -784,6 +810,24 @@ def provider_env() -> dict[str, str]:
             name = key.decode("utf-8", "ignore")
             if name in PROXY_KEYS:
                 found[name] = value.decode("utf-8", "ignore")
+        if found:
+            return found
+    return {}
+
+
+def provider_env() -> dict[str, str]:
+    """Environment for provider CLI probes.
+
+    Order of preference for proxy variables: our own environment, an explicit
+    ~/.config/agent-monitor/env file, tmux's global environment, then a live
+    agent process.  The monitor is often started from a shell (or a detached
+    tmux session) that does not carry the proxy settings the agent CLIs use.
+    """
+    env = dict(os.environ)
+    if any(key in env for key in PROXY_KEYS):
+        return env
+    for source in (_env_file_values(), _tmux_environment(), _provider_process_proxies()):
+        found = {k: v for k, v in source.items() if k in PROXY_KEYS and v}
         if found:
             env.update(found)
             return env
@@ -4184,7 +4228,10 @@ def render(
         bar, style = meter(five, 6)
         quota.add(bar, style)
         quota.add(f" {five:.0f}%/5h", "num")
-        quota.add(f" · {week:.0f}%/wk", "dim")
+        quota.add(" · ", "dim")
+        bar2, style2 = meter(week, 6)
+        quota.add(bar2, style2)
+        quota.add(f" {week:.0f}%/wk", "num")
 
     rec = m.rec_probe.value
     if rec:
