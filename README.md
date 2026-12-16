@@ -26,7 +26,7 @@ A single-file, read-only terminal dashboard for every AI coding agent running on
 - **One screen, every provider.** Codex, Antigravity (`agy`), and ReClaude get their own section with agent count, running count, and aggregate cache hit rate.
 - **Per-agent rows.** Name or working directory, live state (`working`, `thinking`, `tool`, `quiet`, `done`, `idle`), model (with reasoning effort where the provider reports it), cache hit rate, context meter, cumulative output tokens, live tokens/s, a 5-minute trend sparkline, and age.
 - **Subagent trees.** Child agents are nested under their root and collapsed by default with a `+N` badge; expand one tree or all of them.
-- **Quota and burn.** Codex quota with reset time, credits/plan, recent burn rate (`%/h`) and projected time to cap; Antigravity's 5-hour and weekly windows; ReClaude's weekly usage.
+- **Quota and burn.** Codex quota with reset time, credits/plan, recent burn rate (`%/h`) and projected time to cap; Antigravity's 5-hour and weekly windows **per model family** (Gemini Models and Claude and GPT models are independent quotas, both shown); ReClaude's weekly usage.
 - **Adaptive polling.** Running or recently active sessions are polled about every 1.5 seconds, idle sessions every 15 seconds, and the process/tmux map every 20 seconds.
 - **Pause and snapshot.** Freeze the display with `space`, or render a single plain-text or JSON snapshot for SSH, logs, or scripts.
 

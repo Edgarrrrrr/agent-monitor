@@ -920,23 +920,32 @@ def parse_reclaude(text: str):
 
 
 def parse_agy_usage(text: str):
-    """{ "5h": used_fraction, "weekly": used_fraction } from `agy usage --output-format json`."""
+    """Quota groups from `agy usage --output-format json`.
+
+    Returns {"groups": [{"name", "short", "weekly", "5h"}, ...]} with used percentages
+    (0-100).  Antigravity keeps two independent windows per model family, e.g.
+    "Gemini Models" and "Claude and GPT models".
+    """
     try:
         data = json.loads(text)
     except ValueError:
         return None
     groups = (((data.get("command") or {}).get("data") or {}).get("groups")) or []
-    used: dict[str, float] = {}
+    out: list[dict] = []
     for group in groups:
-        # both groups share the account, keep the worse (more used) value per window
+        windows: dict[str, float] = {}
         for bucket in group.get("buckets") or []:
             window = "weekly" if bucket.get("window") == "weekly" else "5h"
             remaining = bucket.get("remaining_fraction")
             if remaining is None:
                 continue
-            pct = max(0.0, min(100.0, (1.0 - float(remaining)) * 100.0))
-            used[window] = max(used.get(window, 0.0), pct)
-    return used or None
+            windows[window] = max(0.0, min(100.0, (1.0 - float(remaining)) * 100.0))
+        if not windows:
+            continue
+        name = str(group.get("name") or "models")
+        short = name.replace(" Models", "").replace(" and ", "/").replace(" models", "")
+        out.append({"name": name, "short": short, **windows})
+    return {"groups": out} if out else None
 
 
 def pb_varint(buf: bytes, i: int) -> tuple[int, int]:
@@ -4223,15 +4232,21 @@ def render(
     if agy:
         quota.add(f" {G.v} ", "dim")
         quota.add("agy ", "p_agy")
-        five = agy.get("5h", 0.0)
-        week = agy.get("weekly", 0.0)
-        bar, style = meter(five, 6)
-        quota.add(bar, style)
-        quota.add(f" {five:.0f}%/5h", "num")
-        quota.add(" · ", "dim")
-        bar2, style2 = meter(week, 6)
-        quota.add(bar2, style2)
-        quota.add(f" {week:.0f}%/wk", "num")
+        for i, group in enumerate(agy.get("groups") or []):
+            if i:
+                quota.add("  ·  ", "dim")
+            quota.add(f"{group.get('short', '')} ", "dim")
+            week = group.get("weekly")
+            five = group.get("5h")
+            if week is not None:
+                bar, style = meter(week, 5)
+                quota.add(bar, style)
+                quota.add(f" {week:.0f}%/wk", "num")
+            if five is not None:
+                quota.add(" ", "")
+                bar, style = meter(five, 5)
+                quota.add(bar, style)
+                quota.add(f" {five:.0f}%/5h", "num")
 
     rec = m.rec_probe.value
     if rec:
