@@ -897,6 +897,66 @@ class Probe:
                 self.next_at = now + 600.0
 
 
+def iso_epoch(value) -> float | None:
+    """ISO-8601 timestamp -> epoch seconds (tolerates a trailing Z)."""
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
+def reclaude_reset_epoch() -> float | None:
+    """Weekly reset timestamp from ReClaude's own usage cache (CLI does not print it)."""
+    try:
+        with open(os.path.expanduser("~/.rec/claude/current"), "r", encoding="utf-8") as fh:
+            account = fh.read().strip()
+        if not account:
+            return None
+        path = os.path.expanduser(f"~/.rec/claude/accounts/{account}/usage.json")
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    usage = data.get("usage") or {}
+    week = usage.get("seven_day") or {}
+    epoch = iso_epoch(week.get("resets_at"))
+    if epoch:
+        return epoch
+    for limit in usage.get("limits") or []:
+        if limit.get("kind") == "weekly_all":
+            epoch = iso_epoch(limit.get("resets_at"))
+            if epoch:
+                return epoch
+    return None
+
+
+def pack_segments(segments: list, inner: int) -> list:
+    """Join header segments with a vertical rule, wrapping to new rows when narrow."""
+    rows: list = []
+    current = None
+    sep = " " + G.v + " "
+    sep_w = dwidth(sep)
+    for seg in segments:
+        if not seg.spans:
+            continue
+        if current is None:
+            current = Line().add(" ")
+            current.spans.extend(seg.spans)
+            continue
+        if current.width() + sep_w + seg.width() > inner:
+            rows.append(current)
+            current = Line().add(" ")
+            current.spans.extend(seg.spans)
+        else:
+            current.add(sep, "dim")
+            current.spans.extend(seg.spans)
+    if current is not None:
+        rows.append(current)
+    return rows
+
+
 def parse_reclaude(text: str):
     """`reclaude org` prints: <org> <email> <plan> <owner>  7d NN%  bound"""
     import re
@@ -916,6 +976,10 @@ def parse_reclaude(text: str):
         value = int(used.group(1)) if used else 0
         if best is None or value > best["used"]:
             best = {"used": value, "plan": plan, "account": account, "reset": bool(reset)}
+    if best is not None:
+        epoch = reclaude_reset_epoch()
+        if epoch:
+            best["resets_at"] = epoch
     return best
 
 
@@ -934,17 +998,21 @@ def parse_agy_usage(text: str):
     out: list[dict] = []
     for group in groups:
         windows: dict[str, float] = {}
+        resets: dict[str, float] = {}
         for bucket in group.get("buckets") or []:
             window = "weekly" if bucket.get("window") == "weekly" else "5h"
             remaining = bucket.get("remaining_fraction")
             if remaining is None:
                 continue
             windows[window] = max(0.0, min(100.0, (1.0 - float(remaining)) * 100.0))
+            reset = iso_epoch(bucket.get("reset_time"))
+            if reset:
+                resets[window] = reset
         if not windows:
             continue
         name = str(group.get("name") or "models")
         short = name.replace(" Models", "").replace(" and ", "/").replace(" models", "")
-        out.append({"name": name, "short": short, **windows})
+        out.append({"name": name, "short": short, **windows, "resets": resets})
     return {"groups": out} if out else None
 
 
@@ -4153,109 +4221,138 @@ def render(
     for _, s, _ in shown:
         mix[getattr(s, "provider", "codex")] = mix.get(getattr(s, "provider", "codex"), 0) + 1
 
-    summary = Line()
+    summary_segs: list = []
     if paused:
-        summary.add(" PAUSED ", "warn").add("· ", "dim")
-    summary.add(f"{len(shown):3d} ", "accent").add("agents", "dim")
+        summary_segs.append(Line().add(" PAUSED ", "warn"))
+    head = Line()
+    head.add(f"{len(shown):3d} ", "accent").add("agents", "dim")
     if len(rows) > len(shown):
-        summary.add(f" +{len(rows) - len(shown)}", "dim")
+        head.add(f" +{len(rows) - len(shown)}", "dim")
     if getattr(m, "pending", 0) > 0:
-        summary.add(f"  loading {m.pending}", "warn")
-    summary.add("   ", "")
-    first = True
+        head.add(f"  loading {m.pending}", "warn")
+    summary_segs.append(head)
+    prov_seg = Line()
     for prov in PROVIDER_ORDER:
         cnt = mix.get(prov, 0)
         if not cnt:
             continue
-        if not first:
-            summary.add("  ", "")
-        first = False
+        if prov_seg.width():
+            prov_seg.add("  ", "")
         _, style = PROVIDER_TAG[prov]
-        summary.add("● ", style)
-        summary.add(f"{prov} ", style)
-        summary.add(f"{cnt}", "num")
-    summary.add("   ", "")
-    summary.add(f"{len(running)} ", "ok").add("running", "dim").add("   ", "")
+        prov_seg.add("● ", style)
+        prov_seg.add(f"{prov} ", style)
+        prov_seg.add(f"{cnt}", "num")
+    if prov_seg.width():
+        summary_segs.append(prov_seg)
+    speed_seg = Line()
+    speed_seg.add(f"{len(running)} ", "ok").add("running", "dim")
     if total_tps > 0:
-        summary.add(f"{total_tps:5.1f}", "num").add(" tok/s", "dim")
+        speed_seg.add(f"  {total_tps:5.1f}", "num").add(" tok/s", "dim")
     else:
-        summary.add("  -.-", "dim").add(" tok/s", "dim")
+        speed_seg.add("   -.-", "dim").add(" tok/s", "dim")
+    summary_segs.append(speed_seg)
     if prompt_total:
         cache_pct = 100.0 * cached_total / prompt_total
-        summary.add("   cache ", "dim")
-        summary.add(
+        cache_seg = Line()
+        cache_seg.add("cache ", "dim")
+        cache_seg.add(
             f"{cache_pct:.1f}%",
             "ok" if cache_pct >= 80 else ("warn" if cache_pct >= 50 else "bad"),
         )
-    out.append(panel_row(summary, width))
+        summary_segs.append(cache_seg)
+    for line_row in pack_segments(summary_segs, width - 5):
+        out.append(panel_row(line_row, width))
 
     rl = m.usage()
     primary = rl.get("primary") or {}
     win = primary.get("window_minutes") or 0
     used = primary.get("used_percent") or 0
-    win_label = f"{win // 1440}d" if win >= 1440 else (f"{win // 60}h" if win >= 60 else f"{win}m")
-    quota = Line()
-    quota.add(" codex ", "p_codex")
+    if win >= 7 * 1440:
+        win_label = "wk"
+    elif win >= 1440:
+        win_label = f"{win // 1440}d"
+    elif win >= 60:
+        win_label = f"{win // 60}h"
+    else:
+        win_label = f"{win}m"
+
+    def reset_badge(epoch) -> str:
+        return f" ⇢{clock(epoch, '%m-%d %H:%M')}" if epoch else ""
+
+    quota_segs: list = []
+
+    seg = Line()
+    seg.add(" codex ", "p_codex")
     if primary:
         bar, style = meter(used, 8)
-        quota.add(bar, style)
-        quota.add(f" {used:.0f}%/{win_label}", "num")
-        quota.add(f" ⇢{clock(primary.get('resets_at'), '%m-%d')}", "dim")
+        seg.add(bar, style)
+        seg.add(f" {used:.0f}%/{win_label}", "num")
+        seg.add(reset_badge(primary.get("resets_at")), "dim")
         credits = (rl.get("credits") or {}).get("balance")
         if credits:
-            quota.add(f" · {float(credits):,.0f} cr", "dim")
+            seg.add(f" · {float(credits):,.0f} cr", "dim")
         if rl.get("plan_type"):
-            quota.add(f" · {rl['plan_type']}", "dim")
+            seg.add(f" · {rl['plan_type']}", "dim")
         age = now - (m.usage_ts or 0)
         if m.usage_ts and age > 3600:
-            quota.add(f" (as of {clock(m.usage_ts, '%m-%d %H:%M')})", "dim")
+            seg.add(f" (as of {clock(m.usage_ts, '%m-%d %H:%M')})", "dim")
         burn = m.burn(now)
         if burn and burn[0] > 0.2:
             rate, pct, _ = burn
             eta = (100.0 - pct) / rate if rate > 0 else 0
-            quota.add(f"  +{rate:.1f}%/h", "warn")
-            quota.add(f" cap in {eta:.1f}h", "bad" if eta < 12 else "warn")
+            seg.add(f"  +{rate:.1f}%/h", "warn")
+            seg.add(f" cap in {eta:.1f}h", "bad" if eta < 12 else "warn")
         elif burn:
-            quota.add("  flat", "ok")
+            seg.add("  flat", "ok")
     elif m.quota:
         ts_last, pct = sorted(m.quota.items())[-1]
-        quota.add(f"{pct:.0f}%/wk", "num")
-        quota.add(f" (as of {clock(ts_last, '%m-%d %H:%M')})", "dim")
+        seg.add(f"{pct:.0f}%/wk", "num")
+        seg.add(f" (as of {clock(ts_last, '%m-%d %H:%M')})", "dim")
     else:
-        quota.add("no data", "dim")
+        seg.add("no data", "dim")
+    quota_segs.append(seg)
 
     agy = m.probe.value
     if not agy and m.probe.checked:
-        quota.add(f" {G.v} ", "dim")
-        quota.add("agy ", "p_agy")
-        quota.add("quota n/a (auth/network)", "dim")
+        seg = Line()
+        seg.add(" agy ", "p_agy")
+        seg.add("quota n/a (auth/network)", "dim")
+        quota_segs.append(seg)
     if agy:
-        quota.add(f" {G.v} ", "dim")
-        quota.add("agy ", "p_agy")
-        for i, group in enumerate(agy.get("groups") or []):
-            if i:
-                quota.add("  ·  ", "dim")
-            quota.add(f"{group.get('short', '')} ", "dim")
+        for group in agy.get("groups") or []:
+            seg = Line()
+            seg.add(" agy ", "p_agy")
+            seg.add(f"{group.get('short', '')} ", "dim")
+            resets = group.get("resets") or {}
             week = group.get("weekly")
             five = group.get("5h")
             if week is not None:
-                bar, style = meter(week, 5)
-                quota.add(bar, style)
-                quota.add(f" {week:.0f}%/wk", "num")
+                bar, style = meter(week, 8)
+                seg.add(bar, style)
+                seg.add(f" {week:.0f}%/wk", "num")
+                seg.add(reset_badge(resets.get("weekly")), "dim")
             if five is not None:
-                quota.add(" ", "")
-                bar, style = meter(five, 5)
-                quota.add(bar, style)
-                quota.add(f" {five:.0f}%/5h", "num")
+                seg.add("  ", "")
+                bar, style = meter(five, 8)
+                seg.add(bar, style)
+                seg.add(f" {five:.0f}%/5h", "num")
+                seg.add(reset_badge(resets.get("5h")), "dim")
+            quota_segs.append(seg)
 
     rec = m.rec_probe.value
     if rec:
-        quota.add(f" {G.v} ", "dim")
-        quota.add("reclaude ", "p_reclaude")
+        seg = Line()
+        seg.add(" reclaude ", "p_reclaude")
         bar, style = meter(rec["used"], 8)
-        quota.add(bar, style)
-        quota.add(f" {rec['used']}%/wk", "num")
-    out.append(panel_row(quota, width))
+        seg.add(bar, style)
+        seg.add(f" {rec['used']:.0f}%/wk", "num")
+        seg.add(reset_badge(rec.get("resets_at")), "dim")
+        if rec.get("plan"):
+            seg.add(f" · {rec['plan']}", "dim")
+        quota_segs.append(seg)
+
+    for line_row in pack_segments(quota_segs, width - 5):
+        out.append(panel_row(line_row, width))
     out.append(panel_bottom(width))
     out.append(Line())
 
@@ -4290,7 +4387,8 @@ def render(
         for entry in groups[prov]:
             items.append(("row", entry))
 
-    table_h = max(5, height - 29)
+    header_extra = max(0, len(out) - 7)
+    table_h = max(5, height - 29 - header_extra)
     sel_pos = 0
     for pos, (kind, payload) in enumerate(items):
         if kind == "row" and payload[0] == selected:
