@@ -2784,7 +2784,7 @@ class Monitor:
 
     def _record_history(self) -> None:
         with self.history_lock:
-            cutoff = time.time() - 7 * 86400
+            cutoff = time.time() - 2 * 86400
             for sess in list(self.sessions.values()):
                 key = "%s:%s" % (getattr(sess, "provider", "codex"), sess.id or sess.path)
                 merged: dict[int, list[int]] = {}
