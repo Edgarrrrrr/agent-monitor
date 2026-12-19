@@ -379,7 +379,7 @@ class Session:
                 continue
             self.apply(rec)
         tps_now = self.window_tps()
-        if tps_now and 0 < tps_now < 120:
+        if tps_now and 0 < tps_now < 400:
             self.last_tps, self.last_tps_ts = tps_now, time.time()
         if self.running and self.last_event and time.time() - self.last_event > 900:
             self.running = False
@@ -1150,9 +1150,14 @@ def agy_active_ids() -> set[str]:
     return live
 
 
-def agy_step_usage(meta: bytes) -> tuple[float, int, int, int, int]:
-    """(timestamp, new input, output, context size, cached input) from a step metadata blob."""
+def agy_step_usage(meta: bytes) -> tuple[float, float, int, int, int, int]:
+    """(start, end, new input, output, context size, cached input) from a step metadata blob.
+
+    Field 1 is when the model request was created; fields 6/7/8/32 carry the
+    completion timestamp of the step.
+    """
     ts = 0.0
+    completed = 0.0
     tokens_in = 0
     tokens_out = 0
     context = 0
@@ -1163,6 +1168,10 @@ def agy_step_usage(meta: bytes) -> tuple[float, int, int, int, int]:
             for sub, inner in pb_fields(value):
                 if sub == 1 and isinstance(inner, int):
                     ts = float(inner)
+        elif field in (6, 7, 8, 32):
+            for sub, inner in pb_fields(value):
+                if sub == 1 and isinstance(inner, int) and inner > completed:
+                    completed = float(inner)
         elif field == 9:
             numbers: dict[int, int] = {}
             for sub, inner in pb_fields(value):
@@ -1173,7 +1182,9 @@ def agy_step_usage(meta: bytes) -> tuple[float, int, int, int, int]:
             context = numbers.get(5, 0) or context
     if context < tokens_in:
         context = tokens_in
-    return ts, tokens_in, tokens_out, context, max(0, context - tokens_in)
+    if completed and ts and completed < ts:
+        completed = ts
+    return ts, completed, tokens_in, tokens_out, context, max(0, context - tokens_in)
 
 
 def agy_text_fields(buf: bytes, depth: int = 0) -> list[str]:
@@ -1409,18 +1420,24 @@ class AgySession:
             return 0, "+", f"done {short_age(age)} ago"
         return 0, ".", "idle"
 
-    def window_tps(self) -> float | None:
+    def window_tps(self, window: float = 60.0) -> float | None:
         samples = list(self.samples)
         if len(samples) < 2:
             return self.step_tps
         end = samples[-1][0]
         if time.time() - end > 150:
             return None
-        first = samples[0]
-        span = end - first[0]
-        delta = samples[-1][1] - first[1]
+        base = None
+        for t, c in samples:
+            if end - t <= window:
+                base = (t, c)
+                break
+        if base is None:
+            base = samples[0]
+        span = end - base[0]
+        delta = samples[-1][1] - base[1]
         if span < 3 or delta <= 0:
-            return None
+            return self.step_tps
         return delta / span
 
     def cache_pct(self) -> float | None:
@@ -1500,7 +1517,7 @@ class AgySession:
         self.steps = int(count or 0)
         for idx, step_type, meta, payload, step_status, error_detail in new_rows:
             self.seen_idx = max(self.seen_idx, int(idx))
-            ts, tokens_in, tokens_out, context, cached = agy_step_usage(meta or b"")
+            ts, completed, tokens_in, tokens_out, context, cached = agy_step_usage(meta or b"")
             step_int = int(step_type or 0)
             if step_int == 132:
                 tool, arg = agy_tool_call(payload or b"")
@@ -1513,7 +1530,7 @@ class AgySession:
             glyph, label = agy_step_event(step_int, payload or b"")
             if int(step_type or 0) == 15 and tokens_out:
                 label = f"reply {tokens_out} tok"
-            when = ts or time.time()
+            when = completed or ts or time.time()
             step_kind = int(step_type or 0)
             if label and glyph != ".":
                 self.events.append((when, glyph, label[:110]))
@@ -1539,16 +1556,16 @@ class AgySession:
                     self.last_prompt_ts = when
                 self.timeline.append((max(self.turn_start, when - gap), when, "msg"))
             elif step_kind == 15:
-                gen_gap = when - (self.last_gen_ts or when - gap)
+                duration = (completed - ts) if (ts and completed and completed > ts) else 0.0
                 tps = None
-                if 2.0 <= gen_gap <= 600 and tokens_out:
-                    estimate = tokens_out / gen_gap
-                    if 0 < estimate < 150:
+                if duration >= 1.0 and tokens_out:
+                    estimate = tokens_out / duration
+                    if 0 < estimate < 400:
                         tps = estimate
                         self.step_tps = estimate
                 self.last_gen_ts = when
                 self.last_turn = {
-                    "start": self.turn_start or (when - gap),
+                    "start": self.turn_start or ts or (when - gap),
                     "end": when,
                     "out": tokens_out,
                     "tps": tps or 0.0,
@@ -1561,7 +1578,7 @@ class AgySession:
                 if texts:
                     reply = max(texts, key=len).replace("\n", " ")
                 self.replies.append((when, reply[:200] if reply else f"{tokens_out} tok"))
-                self.timeline.append((when - max(1.0, gap), when, "think"))
+                self.timeline.append((ts or (when - max(1.0, gap)), when, "think"))
             elif step_kind == 132:
                 self.awaiting_tool = True
                 self.tool_state_ts = when
@@ -1588,7 +1605,7 @@ class AgySession:
         if self.first_ts is None:
             self.first_ts = self.last_event
         tps_now = self.window_tps()
-        if tps_now and 0 < tps_now < 120:
+        if tps_now and 0 < tps_now < 400:
             self.last_tps, self.last_tps_ts = tps_now, time.time()
 
 
@@ -1734,7 +1751,7 @@ class ClaudeSession:
         if self.last_event:
             self.running = (time.time() - self.last_event) < 150
         tps_now = self.window_tps()
-        if tps_now and 0 < tps_now < 120:
+        if tps_now and 0 < tps_now < 400:
             self.last_tps, self.last_tps_ts = tps_now, time.time()
 
     def apply(self, rec: dict) -> None:
@@ -2797,9 +2814,32 @@ class Monitor:
                 best, best_ts = s.rate, ts
         if (not best or best_ts <= 0) and self.seed_rl:
             self.usage_ts = self.seed_rl_ts
-            return self.seed_rl
-        self.usage_ts = best_ts
-        return best or {}
+            raw = self.seed_rl
+        else:
+            self.usage_ts = best_ts
+            raw = best or {}
+        # A snapshot can outlive its window: after resets_at the quota is fresh
+        # again even if no new rollout has been written since.
+        now = time.time()
+        self.usage_reset_from = 0.0
+        if raw:
+            raw = dict(raw)
+            for key in ("primary", "secondary"):
+                part = raw.get(key)
+                if not isinstance(part, dict):
+                    continue
+                resets = part.get("resets_at")
+                window = part.get("window_minutes") or 0
+                if not resets or not window or now < resets:
+                    continue
+                period = window * 60.0
+                jumps = int((now - resets) // period) + 1
+                part = dict(part)
+                part["used_percent"] = 0
+                part["resets_at"] = resets + jumps * period
+                raw[key] = part
+                self.usage_reset_from = max(self.usage_reset_from, float(resets))
+        return raw
 
 
 # --------------------------------------------------------------------------- theme
@@ -3144,7 +3184,8 @@ def safe_tps(s: Session, now: float | None = None) -> float | None:
     if now is not None and not s.running and now - (s.last_event or 0) > 180:
         return None
     tps = s.window_tps()
-    if tps is None or not (0 < tps < 120):
+    limit = 400 if getattr(s, "provider", "") == "agy" else 120
+    if tps is None or not (0 < tps < limit):
         return None
     return tps
 
@@ -4294,9 +4335,12 @@ def render(
         if rl.get("plan_type"):
             seg.add(f" · {rl['plan_type']}", "dim")
         age = now - (m.usage_ts or 0)
-        if m.usage_ts and age > 3600:
+        reset_from = getattr(m, "usage_reset_from", 0.0)
+        if reset_from:
+            seg.add(f" (reset {clock(reset_from, '%m-%d %H:%M')})", "dim")
+        elif m.usage_ts and age > 3600:
             seg.add(f" (as of {clock(m.usage_ts, '%m-%d %H:%M')})", "dim")
-        burn = m.burn(now)
+        burn = None if reset_from else m.burn(now)
         if burn and burn[0] > 0.2:
             rate, pct, _ = burn
             eta = (100.0 - pct) / rate if rate > 0 else 0
