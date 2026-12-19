@@ -328,6 +328,12 @@ class Session:
         except OSError:
             pass
         self.scan_end = self.tail.offset
+        self.tail_start = self.tail.offset
+        self.bucket_floor = 0.0
+        # The tail starts mid-file on long logs: seed the cumulative counters from
+        # the last usage record before the window so the first delta is not the
+        # whole history.
+        self._seed_counters(self.tail.offset)
         # identity and model live near the top of the file, outside the tail window
         try:
             with open(path, "rb") as fh:
@@ -474,7 +480,7 @@ class Session:
                         uncached=max(0, d_in - d_cached),
                         write=d_write,
                     )
-                self.out_cum = out
+                self.out_cum = max(self.out_cum, out)
                 self.samples.append((now, out))
             return
 
@@ -640,6 +646,38 @@ class Session:
         if self.last_turn:
             return "dim", ICONS["done"], f"done {short_age(now - (self.last_turn.get('end') or now))} ago"
         return "dim", ICONS["idle"], f"idle {short_age(idle_for)}"
+
+    def _seed_counters(self, offset: int) -> None:
+        """Initialise cumulative token counters from the last usage record before *offset*."""
+        if offset <= 0:
+            return
+        chunk_size = 512 * 1024
+        floor = max(0, offset - 8 * 1024 * 1024)
+        end = offset
+        try:
+            with open(self.path, "rb") as fh:
+                while end > floor:
+                    start = max(floor, end - chunk_size)
+                    fh.seek(start)
+                    chunk = fh.read(end - start)
+                    for raw in reversed(chunk.splitlines()):
+                        if b'"token_usage_record"' not in raw:
+                            continue
+                        try:
+                            rec = json.loads(raw)
+                        except (json.JSONDecodeError, UnicodeDecodeError):
+                            continue
+                        thread = ((rec.get("payload") or {}).get("thread_token_usage")) or {}
+                        if not isinstance(thread, dict) or not thread:
+                            continue
+                        self.out_cum = int(thread.get("output_tokens") or 0)
+                        self.last_in = int(thread.get("input_tokens") or 0)
+                        self.last_cached = int(thread.get("cached_input_tokens") or 0)
+                        self.last_write = int(thread.get("cache_write_input_tokens") or 0)
+                        return
+                    end = start
+        except OSError:
+            return
 
     def scan_chunk(self, budget: int = 2_000_000) -> bool:
         """Extract historical buckets/tools from the part of the journal before the tail window."""
@@ -1016,6 +1054,15 @@ def parse_agy_usage(text: str):
     return {"groups": out} if out else None
 
 
+# --------------------------------------------------------------------------- claude
+
+
+AGY_ROOT = os.path.expanduser("~/.gemini/antigravity-cli")
+AGY_CONVERSATIONS = os.path.join(AGY_ROOT, "conversations")
+AGY_SUMMARIES = os.path.join(AGY_ROOT, "conversation_summaries.db")
+AGY_PRESENCE = os.path.join(AGY_ROOT, "presence")
+
+
 def pb_varint(buf: bytes, i: int) -> tuple[int, int]:
     value = 0
     shift = 0
@@ -1318,6 +1365,7 @@ class AgySession:
         self.scan_buckets: dict[int, list[int]] = {}
         self.scan_tools: Counter = Counter()
         self.scan_ids: set[str] = set()
+        self.bucket_floor = 0.0
         self.samples: deque = deque(maxlen=400)
         self.step_tps: float | None = None
         self.prev_sample: tuple[float, int] | None = None
@@ -1594,9 +1642,11 @@ class AgySession:
                 self.ctx_tokens = context
                 self.peak_ctx = max(self.peak_ctx, context)
                 self.last_cache_pct = (100.0 * cached / context) if context else None
-                bucket_add(
-                    self.buckets, int(when // 300 * 300), out=tokens_out, cached=cached, uncached=tokens_in
-                )
+                if when > getattr(self, "bucket_floor", 0.0):
+                    bucket_add(
+                        self.buckets, int(when // 300 * 300), out=tokens_out, cached=cached, uncached=tokens_in
+                    )
+                    self.bucket_floor = when
                 self.samples.append((when, self.totals["output_tokens"]))
             if not self.first_ts:
                 self.first_ts = when
@@ -1728,6 +1778,8 @@ class ClaudeSession:
         self.last_tps: float | None = None
         self.last_tps_ts = 0.0
         self.scan_end = self.tail.offset
+        self.tail_start = self.tail.offset
+        self.bucket_floor = 0.0
         self.mtime = 0.0
         try:
             self.mtime = os.path.getmtime(path)
@@ -1804,13 +1856,16 @@ class ClaudeSession:
                 if prompt:
                     self.last_cache_pct = 100.0 * (usage.get("cache_read_input_tokens") or 0) / prompt
                 if fresh:
-                    self.add_bucket(
-                        ts or time.time(),
-                        out=out,
-                        cached=usage.get("cache_read_input_tokens") or 0,
-                        uncached=usage.get("input_tokens") or 0,
-                        write=usage.get("cache_creation_input_tokens") or 0,
-                    )
+                    stamp = ts or time.time()
+                    if stamp > getattr(self, "bucket_floor", 0.0):
+                        self.add_bucket(
+                            stamp,
+                            out=out,
+                            cached=usage.get("cache_read_input_tokens") or 0,
+                            uncached=usage.get("input_tokens") or 0,
+                            write=usage.get("cache_creation_input_tokens") or 0,
+                        )
+                        self.bucket_floor = stamp
                     self.out_cum += out
                     self.ctx_tokens = prompt
                     if prompt > self.peak_ctx:
@@ -2389,7 +2444,8 @@ class HistoryStore:
         except (OSError, ValueError):
             self.sessions = {}
 
-    def record(self, key: str, buckets: dict, tools: Counter, scanned: int, out_total: int) -> None:
+    def record(self, key: str, buckets: dict, tools: Counter, scanned: int, out_total: int,
+               extra: dict | None = None) -> None:
         hourly: dict[str, list[int]] = {}
         for slot, cell in buckets.items():
             if isinstance(cell, (int, float)):
@@ -2402,14 +2458,33 @@ class HistoryStore:
             for i in range(4):
                 agg[i] += int(cell[i])
         entry = self.sessions.get(key, {})
-        if entry.get("hourly") != hourly or entry.get("tools") != dict(tools) or entry.get("scanned") != scanned:
-            self.dirty = True
-        self.sessions[key] = {
-            "hourly": hourly,
-            "tools": dict(tools),
+        # Keep history that the current run could not see (old scans, older hours)
+        # and only raise, never lower, buckets that are recomputed from memory.
+        merged_hourly: dict[str, list[int]] = {}
+        for hour, cell in (entry.get("hourly") or {}).items():
+            if isinstance(cell, (int, float)):
+                cell = [int(cell), 0, 0, 0]
+            merged_hourly[hour] = [int(v) for v in cell][:4]
+        for hour, cell in hourly.items():
+            old = merged_hourly.get(hour)
+            if old is None:
+                merged_hourly[hour] = cell
+            else:
+                merged_hourly[hour] = [max(a, b) for a, b in zip(old, cell)]
+        merged_tools = {k: int(v) for k, v in (entry.get("tools") or {}).items()}
+        for name, count in tools.items():
+            merged_tools[name] = max(merged_tools.get(name, 0), int(count))
+        record = {
+            "hourly": merged_hourly,
+            "tools": merged_tools,
             "scanned": scanned,
             "out": out_total,
         }
+        if extra:
+            record.update(extra)
+        if record != entry:
+            self.dirty = True
+        self.sessions[key] = record
 
     def save(self, force: bool = False) -> None:
         now = time.time()
@@ -2531,6 +2606,7 @@ class Monitor:
                     continue
                 conv_id = os.path.basename(path).rsplit(".", 1)[0]
                 session = AgySession(path, agy_sum.get(conv_id, {}))
+                self._resume_scan(session)
                 session.running = conv_id in agy_active
                 self.sessions[path] = session
                 created += 1
@@ -2708,6 +2784,7 @@ class Monitor:
 
     def _record_history(self) -> None:
         with self.history_lock:
+            cutoff = time.time() - 7 * 86400
             for sess in list(self.sessions.values()):
                 key = "%s:%s" % (getattr(sess, "provider", "codex"), sess.id or sess.path)
                 merged: dict[int, list[int]] = {}
@@ -2720,8 +2797,32 @@ class Monitor:
                             agg[i] += int(cell[i])
                 tools = Counter(getattr(sess, "scan_tools", Counter()))
                 tools.update(getattr(sess, "tool_counts", {}))
+                # Everything needed to resume without re-counting or losing data:
+                # scan position, cumulative counters, recent 5-minute buckets,
+                # tail boundaries and the per-message watermark.
+                recent = {str(slot): [int(v) for v in cell] for slot, cell in merged.items() if slot >= cutoff}
+                counters: dict[str, int] = {}
+                for name in (
+                    "out_cum", "last_in", "last_cached", "last_write",
+                    "scan_last_out", "scan_last_in", "scan_last_cached", "scan_last_write",
+                ):
+                    if hasattr(sess, name):
+                        counters[name] = int(getattr(sess, name) or 0)
+                bounds: dict[str, int] = {}
+                tail = getattr(sess, "tail", None)
+                if tail is not None:
+                    start = getattr(sess, "tail_start", None)
+                    if start is None:
+                        start = getattr(sess, "scan_end", 0)
+                    bounds = {"tail_start": int(start or 0), "end": int(getattr(tail, "offset", 0) or 0)}
+                extra = {
+                    "buckets": recent,
+                    "counters": counters,
+                    "bounds": bounds,
+                    "watermark": float(getattr(sess, "bucket_floor", 0.0) or 0.0),
+                }
                 self.history.record(key, merged, tools, getattr(sess, "scan_pos", 0),
-                                    (sess.totals or {}).get("output_tokens", 0))
+                                    (sess.totals or {}).get("output_tokens", 0), extra)
             self.history.save()
 
     def _scan_loop(self) -> None:
@@ -2745,12 +2846,53 @@ class Monitor:
             time.sleep(0.5)
 
     def _resume_scan(self, session) -> None:
-        """Skip the part of a transcript already folded into the history store."""
+        """Restore persisted history state so a restart neither re-counts nor loses data."""
         key = "%s:%s" % (getattr(session, "provider", "codex"), session.id or session.path)
         with self.history_lock:
             entry = dict(self.history.sessions.get(key) or {})
+        if not entry:
+            return
+        # Recent 5-minute buckets: keeps the 6h charts and lets _record_history
+        # rebuild the current hours without dropping older history.
+        for slot, cell in (entry.get("buckets") or {}).items():
+            try:
+                slot_i = int(slot)
+                vals = [int(v) for v in cell]
+            except (TypeError, ValueError):
+                continue
+            if len(vals) != 4:
+                continue
+            existing = session.buckets.get(slot_i)
+            if existing is None:
+                session.buckets[slot_i] = vals
+            else:
+                for i in range(4):
+                    existing[i] = max(existing[i], vals[i])
+        # Cumulative counters let the tail replay continue from the right baseline.
+        for name, value in (entry.get("counters") or {}).items():
+            if hasattr(session, name) and isinstance(value, (int, float)):
+                setattr(session, name, int(value))
+        # Per-message / per-step providers dedupe the replayed tail by timestamp.
+        watermark = entry.get("watermark")
+        if watermark:
+            session.bucket_floor = max(float(watermark), float(getattr(session, "bucket_floor", 0.0) or 0.0))
+        bounds = entry.get("bounds") or {}
+        tail = getattr(session, "tail", None)
+        if tail is not None:
+            end = bounds.get("end")
+            if end:
+                try:
+                    size = os.path.getsize(session.path)
+                except OSError:
+                    size = int(end)
+                tail.offset = min(int(tail.offset), int(end), size)
+                tail.last_size = size
+            tail_start = bounds.get("tail_start")
+            if tail_start:
+                session.tail_start = int(tail_start)
+                session.scan_end = min(int(tail_start), int(getattr(session, "scan_end", tail_start) or tail_start))
         done = int(entry.get("scanned") or 0)
-        if done > 0:
+        if done > 0 and hasattr(session, "scan_pos"):
             session.scan_pos = min(done, getattr(session, "scan_end", 0))
 
     def _refresh_ctx_windows(self) -> None:
