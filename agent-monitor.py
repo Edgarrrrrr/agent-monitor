@@ -1718,13 +1718,16 @@ class ClaudeSession:
         self.tail_prompt = 0
         self.tail_cached = 0
         self.tail_write = 0
+        self.tail_write_1h = 0
         self.tail_out = 0
         self.bf_prompt = 0
         self.bf_cached = 0
         self.bf_write = 0
+        self.bf_write_1h = 0
         self.bf_out = 0
         self.bf_steps = 0
-        self.msg_seen: dict[str, tuple[int, int, int, int]] = {}
+        self.cache_write_1h_tokens = 0
+        self.msg_seen: dict[str, tuple[int, int, int, int, int]] = {}
         self.msg_done: set[str] = set()
         self.backfill_pos = 0
         self.backfill_end = max(0, self.tail.offset)
@@ -1839,14 +1842,16 @@ class ClaudeSession:
                 self.model = model
             mid = msg.get("id") or rec.get("uuid") or ""
             if usage:
-                d_prompt, d_cached, d_write, d_out, fresh = self._accumulate(mid, usage)
+                d_prompt, d_cached, d_write, d_out, d_write_1h, fresh = self._accumulate(mid, usage)
                 self.tail_prompt += d_prompt
                 self.tail_cached += d_cached
                 self.tail_write += d_write
+                self.tail_write_1h += d_write_1h
                 self.tail_out += d_out
                 self.prompt_tokens = self.bf_prompt + self.tail_prompt
                 self.cached_tokens = self.bf_cached + self.tail_cached
                 self.cache_write_tokens = self.bf_write + self.tail_write
+                self.cache_write_1h_tokens = self.bf_write_1h + self.tail_write_1h
                 out = usage.get("output_tokens") or 0
                 prompt = (
                     (usage.get("input_tokens") or 0)
@@ -1930,33 +1935,37 @@ class ClaudeSession:
                 self.push(ts, ICONS["run"], "prompt: " + clip(text, 70))
             return
 
-    def _accumulate(self, mid: str, usage: dict) -> tuple[int, int, int, int, bool]:
+    def _accumulate(self, mid: str, usage: dict) -> tuple[int, int, int, int, int, bool]:
         """Claude logs the same message several times while streaming: count only growth."""
         inp = usage.get("input_tokens") or 0
         read = usage.get("cache_read_input_tokens") or 0
         write = usage.get("cache_creation_input_tokens") or 0
         out = usage.get("output_tokens") or 0
         prompt = inp + read + write
+        create = usage.get("cache_creation") or {}
+        write_1h = create.get("ephemeral_1h_input_tokens") or 0
         prev = self.msg_seen.get(mid)
         if prev is None:
             if len(self.msg_seen) > 20000:
                 self.msg_seen.clear()
                 self.msg_done.clear()
-            self.msg_seen[mid] = (prompt, read, write, out)
-            return prompt, read, write, out, True
+            self.msg_seen[mid] = (prompt, read, write, out, write_1h)
+            return prompt, read, write, out, write_1h, True
         d = (
             max(0, prompt - prev[0]),
             max(0, read - prev[1]),
             max(0, write - prev[2]),
             max(0, out - prev[3]),
+            max(0, write_1h - prev[4]),
         )
         self.msg_seen[mid] = (
             max(prev[0], prompt),
             max(prev[1], read),
             max(prev[2], write),
             max(prev[3], out),
+            max(prev[4], write_1h),
         )
-        return d[0], d[1], d[2], d[3], False
+        return d[0], d[1], d[2], d[3], d[4], False
 
     def _merged_totals(self) -> dict:
         out = self.bf_out + self.tail_out
@@ -2001,10 +2010,11 @@ class ClaudeSession:
             if not usage:
                 continue
             mid = msg.get("id") or rec.get("uuid") or ""
-            d_prompt, d_cached, d_write, d_out, fresh = self._accumulate(mid, usage)
+            d_prompt, d_cached, d_write, d_out, d_write_1h, fresh = self._accumulate(mid, usage)
             self.bf_prompt += d_prompt
             self.bf_cached += d_cached
             self.bf_write += d_write
+            self.bf_write_1h += d_write_1h
             self.bf_out += d_out
             if fresh:
                 self.bf_steps += 1
@@ -2014,6 +2024,7 @@ class ClaudeSession:
         self.prompt_tokens = self.bf_prompt + self.tail_prompt
         self.cached_tokens = self.bf_cached + self.tail_cached
         self.cache_write_tokens = self.bf_write + self.tail_write
+        self.cache_write_1h_tokens = self.bf_write_1h + self.tail_write_1h
         self.totals = self._merged_totals()
         if self.backfill_pos >= self.backfill_end:
             self.backfill_done = True
@@ -3321,6 +3332,90 @@ def model_badge(s: Session) -> str:
     return model
 
 
+# Official list prices in USD per 1M tokens:
+#   (uncached input, cached input, cache write, output[, 1-hour cache write]).
+# Sources: OpenAI API pricing (gpt-6.3-astra / gpt-6.2-astra, standard tier;
+# codex's 258,400 context window stays below the 272K long-context threshold),
+# Google AI Studio pricing (Gemini 4 Neon, Gemini Helium - implicit caching),
+# Anthropic pricing (Claude Opus 5.5, 1-hour cache writes are 2x input).
+PRICES = {
+    "gpt-6-3-astra": (8.0, 0.40, 10.0, 40.0),
+    "gpt-6-2-astra": (8.0, 0.40, 10.0, 40.0),
+    "gpt-astra-6-3": (8.0, 0.40, 10.0, 40.0),
+    "gemini-4-neon": (3.0, 0.15, 0.0, 15.0),
+    "gemini-helium": (1.5, 0.075, 0.0, 7.5),
+    "claude-opus-5-5": (4.0, 0.20, 5.0, 20.0, 8.0),
+}
+
+
+def price_key(model: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", (model or "").lower()).strip("-")
+
+
+def cost_parts(s) -> tuple[float, float, float, float, float] | None:
+    """(total, input, cache-read, cache-write, output) USD at official list prices."""
+    price = PRICES.get(price_key(getattr(s, "model", "") or ""))
+    if price is None:
+        return None
+    tot = s.totals or {}
+    provider = getattr(s, "provider", "codex")
+    out = int(tot.get("output_tokens") or 0)
+    w1h = 0
+    if provider == "reclaude":
+        prompt = int(getattr(s, "prompt_tokens", 0) or tot.get("input_tokens") or 0)
+        cached = int(getattr(s, "cached_tokens", 0) or 0)
+        write = int(getattr(s, "cache_write_tokens", 0) or 0)
+        uncached = max(0, prompt - cached - write)
+        w1h = min(write, int(getattr(s, "cache_write_1h_tokens", 0) or 0))
+    elif provider == "agy":
+        raw_in = int(tot.get("input_tokens") or 0)
+        cached = int(tot.get("cached_input_tokens") or 0)
+        uncached = max(0, raw_in - cached)
+        write = 0
+    else:
+        raw_in = int(tot.get("input_tokens") or 0)
+        cached = int(tot.get("cached_input_tokens") or 0)
+        write = int(tot.get("cache_write_input_tokens") or 0)
+        uncached = max(0, raw_in - cached - write)
+    w5m = max(0, write - w1h)
+    p_in, p_cached, p_write, p_out = price[:4]
+    p_write_1h = price[4] if len(price) > 4 else p_write
+    in_cost = uncached * p_in / 1e6
+    cached_cost = cached * p_cached / 1e6
+    write_cost = (w5m * p_write + w1h * p_write_1h) / 1e6
+    out_cost = out * p_out / 1e6
+    return in_cost + cached_cost + write_cost + out_cost, in_cost, cached_cost, write_cost, out_cost
+
+
+def session_cost(s) -> float | None:
+    parts = cost_parts(s)
+    return parts[0] if parts else None
+
+
+def fmt_usd(v: float) -> str:
+    if v >= 1000:
+        return f"${v / 1000:.1f}k"
+    if v >= 100:
+        return f"${v:.0f}"
+    return f"${v:.2f}"
+
+
+def add_cost_line(c: Line, s) -> None:
+    """Append the estimated cost and its token-class breakdown to a detail row."""
+    parts = cost_parts(s)
+    if parts is None:
+        c.add(f"no official price for {s.model or 'this model'}", "dim")
+        return
+    total, in_cost, cached_cost, write_cost, out_cost = parts
+    c.add(f"≈ ${total:,.2f}", "num")
+    c.add(f" · in ${in_cost:,.2f}", "dim")
+    if cached_cost:
+        c.add(f" · cache read ${cached_cost:,.2f}", "dim")
+    if write_cost:
+        c.add(f" · cache write ${write_cost:,.2f}", "dim")
+    c.add(f" · out ${out_cost:,.2f}", "dim")
+
+
 def safe_tps(s: Session, now: float | None = None) -> float | None:
     """Plausible live tok/s.  Only running agents have a "now" number; a finished
     agent keeps history in OUT and the trend sparkline, not a live rate."""
@@ -3397,6 +3492,7 @@ def columns(width: int) -> list[tuple[str, int, str]]:
         ("cache", 6, "right"),
         ("ctx", 17, "left"),
         ("out", 7, "right"),
+        ("cost", 8, "right"),
         ("tps", 6, "right"),
         ("trend", 13, "left"),
         ("age", 7, "right"),
@@ -3405,7 +3501,7 @@ def columns(width: int) -> list[tuple[str, int, str]]:
     def total(cs):
         return 2 + sum(c[1] for c in cs) + 2 * (len(cs) - 1)
 
-    for drop in ("trend", "model", "ctx"):
+    for drop in ("trend", "model", "ctx", "cost"):
         if total(cols) <= width - 2:
             break
         cols = [c for c in cols if c[0] != drop] or cols
@@ -3420,7 +3516,8 @@ def columns(width: int) -> list[tuple[str, int, str]]:
 
 def table_header(cols, width: int) -> list[Line]:
     names = {"name": "AGENT", "state": "STATE", "model": "MODEL", "cache": "CACHE",
-             "ctx": "CONTEXT", "out": "OUT", "tps": "TOK/S", "trend": "TREND", "age": "AGE"}
+             "ctx": "CONTEXT", "out": "OUT", "cost": "COST", "tps": "TOK/S",
+             "trend": "TREND", "age": "AGE"}
     line = Line().add("  ", "")
     for i, (key, cw, align) in enumerate(cols):
         if i:
@@ -3599,6 +3696,10 @@ def agent_row(depth: int, s: Session, prefix: str, cols, now: float, tag: str = 
                 line.add(" " * max(0, cw - 15), "")
         elif key == "out":
             fit_cell(line, num((s.totals or {}).get("output_tokens")), cw, "right", "num")
+        elif key == "cost":
+            value = session_cost(s)
+            fit_cell(line, fmt_usd(value) if value is not None else "-", cw, "right",
+                     "num" if value is not None else "dim")
         elif key == "tps":
             tps, stale = display_tps(s, now)
             if tps is None:
@@ -4156,6 +4257,7 @@ def detail_body(m: Monitor, s, now: float, width: int, rows: list) -> list[Line]
                 c.add(f" · cache write {num(getattr(s, 'cache_write_tokens', 0))}", "dim")
             c.add(f" · out {num(tot.get('output_tokens'))}", "num")
     kv("tokens", with_tokens)
+    kv("cost", lambda c: add_cost_line(c, s))
 
     def with_cache(c: Line) -> None:
         pct = s.cache_pct()
@@ -4455,6 +4557,18 @@ def render(
             "ok" if cache_pct >= 80 else ("warn" if cache_pct >= 50 else "bad"),
         )
         summary_segs.append(cache_seg)
+    total_cost = 0.0
+    priced = 0
+    for _depth, _s, _prefix in shown:
+        _value = session_cost(_s)
+        if _value is not None:
+            total_cost += _value
+            priced += 1
+    if priced:
+        cost_seg = Line()
+        cost_seg.add("cost ", "dim")
+        cost_seg.add(f"${total_cost:,.2f}", "num")
+        summary_segs.append(cost_seg)
     for line_row in pack_segments(summary_segs, width - 5):
         out.append(panel_row(line_row, width))
 
@@ -4740,6 +4854,7 @@ def render(
                 c.add(f" · out {num((s.totals or {}).get('output_tokens'))}", "num")
 
         kv("tokens", with_tokens)
+        kv("cost", lambda c: add_cost_line(c, s))
 
         def with_cache(c: Line) -> None:
             pct = s.cache_pct()
@@ -5598,6 +5713,7 @@ def main() -> int:
                         "state": s.status(time.time())[2],
                         "ctx_pct": s.ctx_pct(),
                         "tokens": s.totals,
+                        "cost_usd": round(session_cost(s), 4),
                         "tok_per_s": s.window_tps(),
                         "step_tok_per_s": s.step_tps,
                         "last_turn": s.last_turn,
