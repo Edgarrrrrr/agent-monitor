@@ -3322,8 +3322,9 @@ def model_badge(s: Session) -> str:
 
 
 def safe_tps(s: Session, now: float | None = None) -> float | None:
-    """Plausible tok/s, only while the agent is alive."""
-    if now is not None and not s.running and now - (s.last_event or 0) > 180:
+    """Plausible live tok/s.  Only running agents have a "now" number; a finished
+    agent keeps history in OUT and the trend sparkline, not a live rate."""
+    if not s.running:
         return None
     tps = s.window_tps()
     limit = 400 if getattr(s, "provider", "") == "agy" else 120
@@ -3692,7 +3693,12 @@ def stats_body(m: Monitor, now: float, width: int, sessions: list, span_hours: i
     tps_series = [v / step for v in out_series]
     peak = max(tps_series) if tps_series else 0
     avg = sum(tps_series[-12:]) / 12 if tps_series else 0
-    current = sum((safe_tps(x, now) or 0.0) for x in sessions if getattr(x, "running", False))
+    current = 0.0
+    for x in sessions:
+        if getattr(x, "running", False):
+            value, _stale = display_tps(x, now)
+            if value:
+                current += value
     last_bucket = tps_series[-2] if len(tps_series) > 1 else 0
 
     def row(content: Line) -> None:
@@ -3882,7 +3888,9 @@ def stats_body(m: Monitor, now: float, width: int, sessions: list, span_hours: i
         slot["n"] += 1
         slot["run"] += 1 if getattr(sess, "running", False) else 0
         if getattr(sess, "running", False):
-            slot["tps"] += safe_tps(sess, now) or 0.0
+            value, _stale = display_tps(sess, now)
+            if value:
+                slot["tps"] += value
         slot["out"] += (sess.totals or {}).get("output_tokens", 0)
         slot["prompt"] += getattr(sess, "prompt_tokens", 0) or 0
         slot["cached"] += getattr(sess, "cached_tokens", 0) or 0
@@ -4372,7 +4380,11 @@ def render(
         return out, len(shown), top
 
     running = [s for _, s, _ in shown if s.running]
-    total_tps = sum((safe_tps(s, now) or 0.0) for s in running)
+    total_tps = 0.0
+    for _depth, _s, _prefix in shown:
+        value, _stale = display_tps(_s, now)
+        if value:
+            total_tps += value
 
     # ---- header panel -----------------------------------------------------
     clock_at = frozen_at if (paused and frozen_at) else time.time()
