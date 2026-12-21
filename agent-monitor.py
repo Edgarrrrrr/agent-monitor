@@ -5283,6 +5283,11 @@ def curses_main(stdscr, m: Monitor, interval: float) -> None:
             except Exception:
                 pass
             try:
+                with open(os.path.join(os.path.dirname(HISTORY_PATH), "update.log"), "a", encoding="utf-8") as fh:
+                    fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} updated to {_UPDATE_READY}, restarting\n")
+            except OSError:
+                pass
+            try:
                 curses.endwin()
             except Exception:
                 pass
@@ -5716,7 +5721,9 @@ def fetch_latest_source(timeout: float = 20.0) -> str | None:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies))
 
     def get(url: str) -> bytes | None:
-        request = urllib.request.Request(url, headers={"User-Agent": "agent-monitor updater"})
+        request = urllib.request.Request(
+            url, headers={"User-Agent": "agent-monitor updater", "Cache-Control": "no-cache"}
+        )
         try:
             with opener.open(request, timeout=timeout) as response:
                 return response.read(4 * 1024 * 1024)
