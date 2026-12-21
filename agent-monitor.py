@@ -5683,6 +5683,7 @@ def curses_main(stdscr, m: Monitor, interval: float) -> None:
 
 # --------------------------------------------------------------------------- update
 
+UPDATE_API = "https://api.github.com/repos/Edgarrrrrr/agent-monitor/commits?path=agent-monitor.py&per_page=1"
 UPDATE_URL = "https://raw.githubusercontent.com/Edgarrrrrr/agent-monitor/main/agent-monitor.py"
 UPDATE_EVERY = 6 * 3600
 _UPDATE_READY = ""  # content stamp of a freshly installed version, awaiting restart
@@ -5693,7 +5694,13 @@ def source_stamp(text: str) -> str:
 
 
 def fetch_latest_source(timeout: float = 20.0) -> str | None:
-    """Download the published script; None when offline or when it looks wrong."""
+    """Download the published script; None when offline or when it looks wrong.
+
+    Ask the GitHub API for the newest commit touching the file, then fetch the raw
+    file at that commit.  The plain .../main/... URL is CDN-cached and can still
+    serve the previous revision for minutes after a push -- installing that would
+    roll the script backwards.
+    """
     import urllib.request
 
     env = provider_env()
@@ -5707,12 +5714,28 @@ def fetch_latest_source(timeout: float = 20.0) -> str | None:
         elif lower == "https_proxy":
             proxies.setdefault("https", value)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies))
-    request = urllib.request.Request(UPDATE_URL, headers={"User-Agent": "agent-monitor updater"})
+
+    def get(url: str) -> bytes | None:
+        request = urllib.request.Request(url, headers={"User-Agent": "agent-monitor updater"})
+        try:
+            with opener.open(request, timeout=timeout) as response:
+                return response.read(4 * 1024 * 1024)
+        except Exception:
+            return None
+
+    api = get(UPDATE_API)
+    if not api:
+        return None
     try:
-        with opener.open(request, timeout=timeout) as response:
-            raw = response.read(4 * 1024 * 1024)
+        sha = str(json.loads(api)[0]["sha"])
+    except (ValueError, TypeError, KeyError, IndexError):
+        return None
+    raw = get(f"https://raw.githubusercontent.com/Edgarrrrrr/agent-monitor/{sha}/agent-monitor.py")
+    if not raw:
+        return None
+    try:
         text = raw.decode("utf-8")
-    except Exception:
+    except UnicodeDecodeError:
         return None
     if "def main(" not in text or "HISTORY_PATH" not in text:
         return None
