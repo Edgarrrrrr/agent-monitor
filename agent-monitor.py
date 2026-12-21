@@ -5691,6 +5691,9 @@ def curses_main(stdscr, m: Monitor, interval: float) -> None:
 UPDATE_API = "https://api.github.com/repos/Edgarrrrrr/agent-monitor/commits?path=agent-monitor.py&per_page=1"
 UPDATE_URL = "https://raw.githubusercontent.com/Edgarrrrrr/agent-monitor/main/agent-monitor.py"
 UPDATE_EVERY = 6 * 3600
+# Bumped on every change to this file (the sync helper sets it): a fetched copy
+# with a lower BUILD is a stale CDN/API answer and must not be installed.
+BUILD = 20261221225543
 _UPDATE_READY = ""  # content stamp of a freshly installed version, awaiting restart
 
 
@@ -5746,6 +5749,9 @@ def fetch_latest_source(timeout: float = 20.0) -> str | None:
         return None
     if "def main(" not in text or "HISTORY_PATH" not in text:
         return None
+    build = re.search(r"^BUILD = (\d+)", text, re.M)
+    if build and int(build.group(1)) < BUILD:
+        return None  # an older cached copy: never roll the script backwards
     try:
         compile(text, "agent-monitor.py", "exec")
     except SyntaxError:
