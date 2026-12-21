@@ -4484,9 +4484,12 @@ def render(
         out.append(foot.fit(width - 1))
         return out, len(shown), top
 
-    running = [s for _, s, _ in shown if s.running]
+    # Aggregates cover the whole current view (every provider/text filter result),
+    # including subagents hidden by a collapsed root or the row budget.
+    view = rows
+    running = [s for _, s, _ in view if s.running]
     total_tps = 0.0
-    for _depth, _s, _prefix in shown:
+    for _depth, _s, _prefix in view:
         value, _stale = display_tps(_s, now)
         if value:
             total_tps += value
@@ -4515,10 +4518,10 @@ def render(
         )
     )
 
-    prompt_total = sum(getattr(s, "prompt_tokens", 0) for _, s, _ in shown)
-    cached_total = sum(getattr(s, "cached_tokens", 0) for _, s, _ in shown)
+    prompt_total = sum(getattr(s, "prompt_tokens", 0) for _, s, _ in view)
+    cached_total = sum(getattr(s, "cached_tokens", 0) for _, s, _ in view)
     mix: dict[str, int] = {}
-    for _, s, _ in shown:
+    for _, s, _ in view:
         mix[getattr(s, "provider", "codex")] = mix.get(getattr(s, "provider", "codex"), 0) + 1
 
     summary_segs: list = []
@@ -4562,7 +4565,7 @@ def render(
         summary_segs.append(cache_seg)
     total_cost = 0.0
     priced = 0
-    for _depth, _s, _prefix in shown:
+    for _depth, _s, _prefix in view:
         _value = session_cost(_s)
         if _value is not None:
             total_cost += _value
@@ -5693,7 +5696,7 @@ UPDATE_URL = "https://raw.githubusercontent.com/Edgarrrrrr/agent-monitor/main/ag
 UPDATE_EVERY = 6 * 3600
 # Bumped on every change to this file (the sync helper sets it): a fetched copy
 # with a lower BUILD is a stale CDN/API answer and must not be installed.
-BUILD = 20261221225847
+BUILD = 20261221230119
 _UPDATE_READY = ""  # content stamp of a freshly installed version, awaiting restart
 
 
