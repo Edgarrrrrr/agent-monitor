@@ -5,13 +5,15 @@ Watches the transcripts and logs that Codex, Antigravity (agy) and ReClaude
 already write, and renders one row per agent (root session + subagents) with
 live state, throughput, context usage and cache hit rate.
 
-Read-only: it never touches agent state and never opens a network connection.
+Read-only with respect to agent state.  The only network access is the updater:
+`--update` (or a background check every 6 hours) fetches the latest script from GitHub.
 Quota figures come from running the providers' own CLI commands.
 
 Usage
   agent-monitor                  # interactive TUI
   agent-monitor --once           # one plain-text snapshot (good over ssh)
   agent-monitor --once --json    # machine-readable
+  agent-monitor --update         # fetch the latest version from GitHub
 
 See README.md for the full key map and options.
 """
@@ -21,6 +23,7 @@ from __future__ import annotations
 import argparse
 import curses
 import glob
+import hashlib
 import json
 import os
 import re
@@ -5268,8 +5271,22 @@ def curses_main(stdscr, m: Monitor, interval: float) -> None:
     rows: list = []
     shown: list = []
 
+    if not os.environ.get("AGENT_MONITOR_NO_UPDATE"):
+        threading.Thread(target=update_worker, name="update", daemon=True).start()
+
     while True:
         now = time.time()
+        if _UPDATE_READY:
+            # a new version was fetched in the background: flush state and re-exec
+            try:
+                m._record_history()
+            except Exception:
+                pass
+            try:
+                curses.endwin()
+            except Exception:
+                pass
+            os.execv(sys.executable, [sys.executable] + sys.argv)
         if shown:
             m.focus_path = shown[min(selected, len(shown) - 1)][1].path
         if not paused and now - last_poll >= interval:
@@ -5664,6 +5681,90 @@ def curses_main(stdscr, m: Monitor, interval: float) -> None:
             selected_id = getattr(shown[min(selected, len(shown) - 1)][1], "id", None)
 
 
+# --------------------------------------------------------------------------- update
+
+UPDATE_URL = "https://raw.githubusercontent.com/Edgarrrrrr/agent-monitor/main/agent-monitor.py"
+UPDATE_EVERY = 6 * 3600
+_UPDATE_READY = ""  # content stamp of a freshly installed version, awaiting restart
+
+
+def source_stamp(text: str) -> str:
+    return hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()[:8]
+
+
+def fetch_latest_source(timeout: float = 20.0) -> str | None:
+    """Download the published script; None when offline or when it looks wrong."""
+    import urllib.request
+
+    env = provider_env()
+    proxies: dict[str, str] = {}
+    for key, value in env.items():
+        if not value:
+            continue
+        lower = key.lower()
+        if lower == "http_proxy":
+            proxies.setdefault("http", value)
+        elif lower == "https_proxy":
+            proxies.setdefault("https", value)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies))
+    request = urllib.request.Request(UPDATE_URL, headers={"User-Agent": "agent-monitor updater"})
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            raw = response.read(4 * 1024 * 1024)
+        text = raw.decode("utf-8")
+    except Exception:
+        return None
+    if "def main(" not in text or "HISTORY_PATH" not in text:
+        return None
+    try:
+        compile(text, "agent-monitor.py", "exec")
+    except SyntaxError:
+        return None
+    return text
+
+
+def install_source(text: str, path: str | None = None) -> str:
+    """Replace the running script with *text*: 'same', 'updated' or 'error: ...'."""
+    path = path or os.path.realpath(__file__)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            if fh.read() == text:
+                return "same"
+        mode = os.stat(path).st_mode & 0o7777
+        tmp = path + ".update"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+        return "updated"
+    except OSError as exc:
+        return f"error: {exc}"
+
+
+def update_once() -> tuple[str, str]:
+    """(status, message) for the --update flag; status is same/updated/failed."""
+    text = fetch_latest_source()
+    if text is None:
+        return "failed", "could not fetch the latest agent-monitor.py from GitHub"
+    result = install_source(text)
+    if result == "same":
+        return "same", f"agent-monitor is up to date ({source_stamp(text)})"
+    if result == "updated":
+        return "updated", f"updated to {source_stamp(text)} - restart the monitor to use it"
+    return "failed", result
+
+
+def update_worker() -> None:
+    """Background check for new code: once shortly after start, then every 6 hours."""
+    global _UPDATE_READY
+    time.sleep(8.0)
+    while True:
+        text = fetch_latest_source()
+        if text is not None and install_source(text) == "updated":
+            _UPDATE_READY = source_stamp(text)
+        time.sleep(UPDATE_EVERY)
+
+
 # --------------------------------------------------------------------------- main
 
 
@@ -5680,7 +5781,13 @@ def main() -> int:
     ap.add_argument("--height", type=int, default=0, help="height for --once (default 46)")
     ap.add_argument("--ascii", action="store_true", help="force ASCII glyphs")
     ap.add_argument("--settle", type=float, default=0.0, help="extra seconds to wait before --once snapshot")
+    ap.add_argument("--update", action="store_true", help="fetch the latest version from GitHub and replace this script")
     args = ap.parse_args()
+
+    if args.update:
+        status, message = update_once()
+        print(message)
+        return 0 if status in ("same", "updated") else 1
 
     G = Glyphs(not args.ascii and detect_unicode(sys.stdout))
 

@@ -1,6 +1,6 @@
 # agent-monitor
 
-A single-file, read-only terminal dashboard for every AI coding agent running on your machine. `agent-monitor` watches the transcripts and logs that Codex CLI, Google Antigravity (`agy`), and ReClaude already write, and renders every root session and subagent on one screen: live state, tokens/s, context usage, cache hit rate, token burn, tool calls, and quota — plus one-key jump into the agent's tmux pane or resume in a new window. It uses only the Python standard library, never opens a network connection of its own, and never modifies agent state.
+A single-file, read-only terminal dashboard for every AI coding agent running on your machine. `agent-monitor` watches the transcripts and logs that Codex CLI, Google Antigravity (`agy`), and ReClaude already write, and renders every root session and subagent on one screen: live state, tokens/s, context usage, cache hit rate, token burn, tool calls, and quota — plus one-key jump into the agent's tmux pane or resume in a new window. It uses only the Python standard library and never modifies agent state. The only network access is the optional self-updater, which fetches the latest single-file script from this repository.
 
 ```text
  AGENTS  macbook · 14:03:22 · 1.5s · show 5/23          codex 42%/7d · agy 18%/5h 61%/wk · reclaude 37%/wk
@@ -54,6 +54,7 @@ A single-file, read-only terminal dashboard for every AI coding agent running on
 - **Resume in a new window.** `o` opens the root agent in a fresh tmux window (session `agents`) in its recorded working directory, using the provider's own resume command (`codex resume <id>`, `agy --conversation <id>`, or `reclaude cli --resume <id>`).
 - **Headless-aware.** Agents running without a pane (`codex exec`, detached sessions, or agents driven by another agent) are labelled as such; the monitor shows the resume command instead of pretending it can attach.
 - **Scriptable snapshots.** `--once` prints a width/height-controlled text dashboard, `--json` emits a machine-readable array, and `--ascii` replaces Unicode glyphs for limited terminals.
+- **Self-update.** `--update` fetches the latest `agent-monitor.py` from GitHub (via the same proxy settings as the quota probes) and replaces the running script atomically. In the interactive dashboard the check also runs in the background ~8 seconds after start and then every 6 hours: a new version is written in place and the dashboard re-execs itself automatically. Set `AGENT_MONITOR_NO_UPDATE=1` to disable the background check.
 
 ## Supported providers
 
@@ -153,6 +154,7 @@ In the stats view, `j`/`k` (or page keys) and `g`/`G` scroll, and `h` cycles the
 | `--height N` | Snapshot height in rows (text mode only). Default `46`. |
 | `--ascii` | Force ASCII glyphs instead of Unicode (otherwise auto-detected). |
 | `--settle SECONDS` | Keep polling for this long before printing a snapshot. Default `0`. |
+| `--update` | Fetch the latest `agent-monitor.py` from GitHub, replace this script, and exit (0 = up to date or updated). |
 | `-h`, `--help` | Show usage. |
 
 ## How it works
@@ -163,9 +165,9 @@ Parsing is per provider. Codex is JSONL events (`token_usage_record`, `token_cou
 
 ## Privacy
 
-`agent-monitor` is read-only with respect to your agents. It opens rollout files and transcripts for reading and opens Antigravity's SQLite databases with SQLite's `mode=ro` URI flag; it never writes into `~/.codex`, `~/.gemini`, `~/.rec`, or any agent's state. Its only writes are its own `history.json` and `ui.json` (and their temporary files) under `~/.local/state/agent-monitor/`.
+`agent-monitor` is read-only with respect to your agents. It opens rollout files and transcripts for reading and opens Antigravity's SQLite databases with SQLite's `mode=ro` URI flag; it never writes into `~/.codex`, `~/.gemini`, `~/.rec`, or any agent's state. Its only writes are its own `history.json` and `ui.json` (and their temporary files) under `~/.local/state/agent-monitor/`, plus the script itself when `--update` (or the background check) installs a new version.
 
-The monitor itself never opens a socket, fetches a URL, or uploads anything. Everything stays local. The only shell-outs are local helpers: `ps` for process discovery, `tmux` for pane mapping and the jump/resume actions you trigger, and each provider's own CLI for quota — `agy usage --output-format json` and `reclaude org`. Those CLI commands may contact the provider's service (that is how they know the quota), but the monitor only runs the commands the provider ships and parses their output. Pressing `Enter`/`o` spawns the provider's own resume command in tmux; nothing runs unattended against an agent's session.
+The only network request the monitor makes itself is the optional self-update download of `agent-monitor.py` from `raw.githubusercontent.com` (the same URL you would `curl` to install it); nothing is uploaded. Everything else stays local. The only shell-outs are local helpers: `ps` for process discovery, `tmux` for pane mapping and the jump/resume actions you trigger, and each provider's own CLI for quota — `agy usage --output-format json` and `reclaude org`. Those CLI commands may contact the provider's service (that is how they know the quota), but the monitor only runs the commands the provider ships and parses their output. Pressing `Enter`/`o` spawns the provider's own resume command in tmux; nothing runs unattended against an agent's session.
 
 ## Caveats and limitations
 
