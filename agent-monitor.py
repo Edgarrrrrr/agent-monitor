@@ -5693,7 +5693,7 @@ UPDATE_URL = "https://raw.githubusercontent.com/Edgarrrrrr/agent-monitor/main/ag
 UPDATE_EVERY = 6 * 3600
 # Bumped on every change to this file (the sync helper sets it): a fetched copy
 # with a lower BUILD is a stale CDN/API answer and must not be installed.
-BUILD = 20261221225606
+BUILD = 20261221225847
 _UPDATE_READY = ""  # content stamp of a freshly installed version, awaiting restart
 
 
@@ -5856,7 +5856,7 @@ def main() -> int:
                         "state": s.status(time.time())[2],
                         "ctx_pct": s.ctx_pct(),
                         "tokens": s.totals,
-                        "cost_usd": round(session_cost(s), 4),
+                        "cost_usd": None if session_cost(s) is None else round(session_cost(s), 4),
                         "tok_per_s": s.window_tps(),
                         "step_tok_per_s": s.step_tps,
                         "last_turn": s.last_turn,
