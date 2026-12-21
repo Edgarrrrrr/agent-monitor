@@ -5693,7 +5693,7 @@ UPDATE_URL = "https://raw.githubusercontent.com/Edgarrrrrr/agent-monitor/main/ag
 UPDATE_EVERY = 6 * 3600
 # Bumped on every change to this file (the sync helper sets it): a fetched copy
 # with a lower BUILD is a stale CDN/API answer and must not be installed.
-BUILD = 20261221225543
+BUILD = 20261221225606
 _UPDATE_READY = ""  # content stamp of a freshly installed version, awaiting restart
 
 
@@ -5750,7 +5750,7 @@ def fetch_latest_source(timeout: float = 20.0) -> str | None:
     if "def main(" not in text or "HISTORY_PATH" not in text:
         return None
     build = re.search(r"^BUILD = (\d+)", text, re.M)
-    if build and int(build.group(1)) < BUILD:
+    if not build or int(build.group(1)) < BUILD:
         return None  # an older cached copy: never roll the script backwards
     try:
         compile(text, "agent-monitor.py", "exec")
@@ -5781,7 +5781,7 @@ def update_once() -> tuple[str, str]:
     """(status, message) for the --update flag; status is same/updated/failed."""
     text = fetch_latest_source()
     if text is None:
-        return "failed", "could not fetch the latest agent-monitor.py from GitHub"
+        return "failed", "could not fetch a newer agent-monitor.py from GitHub (offline, or GitHub is still serving an older revision; try again shortly)"
     result = install_source(text)
     if result == "same":
         return "same", f"agent-monitor is up to date ({source_stamp(text)})"
