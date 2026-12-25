@@ -21,6 +21,7 @@ See README.md for the full key map and options.
 from __future__ import annotations
 
 import argparse
+import math
 import curses
 import glob
 import hashlib
@@ -32,11 +33,15 @@ import shutil
 import sqlite3
 import subprocess
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from copy import copy
+from functools import lru_cache
+from itertools import groupby, islice
 import sys
 import unicodedata
 import time
 from collections import Counter, deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 CODEX_HOME = os.environ.get("CODEX_HOME", os.path.expanduser("~/.codex"))
 SEED_BYTES = 1_500_000
@@ -75,6 +80,42 @@ def bucket_add(store: dict, slot: int, out: int = 0, cached: int = 0, uncached: 
     cell[3] += write
 
 
+RATE_WINDOW = 60.0
+
+
+def output_rate(samples, now, window=RATE_WINDOW):
+    """Recent output per wall second, including the time waiting for new usage."""
+    if len(samples) < 2 or window <= 0 or samples[-1][0] <= now - window:
+        return None
+    start = max(now - window, samples[0][0])
+    if now - start < 1:
+        return None
+    last = later = None
+    for stamp, count in reversed(samples):
+        if stamp > now:
+            continue
+        if stamp <= start:
+            if later is None:
+                return None
+            # Only the interval crossing the left boundary needs interpolation.
+            if stamp < start:
+                later_stamp, later_count = later
+                count += (later_count - count) * (start - stamp) / (later_stamp - stamp)
+            return (last - count) / (now - start) if last > count else None
+        if last is None:
+            last = count
+        later = stamp, count
+    return None
+
+
+def record_output(samples, stamp, total):
+    """Coalesce simultaneous completions and keep delayed updates monotonic."""
+    if samples and stamp <= samples[-1][0]:
+        samples[-1] = (samples[-1][0], total)
+    else:
+        samples.append((stamp, total))
+
+
 class Tail:
     """Incrementally read complete lines appended to a file."""
 
@@ -82,6 +123,7 @@ class Tail:
         self.path = path
         self.offset = 0
         self.last_size = 0
+        self.last_poll = time.monotonic()
         try:
             size = os.path.getsize(path)
             self.last_size = size
@@ -90,7 +132,7 @@ class Tail:
             pass
 
     def poll(self) -> tuple[list[bytes], float]:
-        """Return new complete lines and the byte growth since last poll."""
+        """Return new complete lines and the average write rate in bytes/s."""
         try:
             size = os.path.getsize(self.path)
             with open(self.path, "rb") as fh:
@@ -98,13 +140,16 @@ class Tail:
                 chunk = fh.read()
         except OSError:
             return [], 0.0
-        growth = max(0, size - self.last_size)
+        now = time.monotonic()
+        growth = max(0, size - self.last_size) / max(0.001, now - self.last_poll)
+        self.last_poll = now
         self.last_size = size
         if not chunk:
             return [], growth
         cut = chunk.rfind(b"\n")
         if cut < 0:
-            self.offset += len(chunk)  # keep memory bounded on pathological lines
+            # The writer may be in the middle of a JSON record. Leave the
+            # cursor on its first byte until we see the terminating newline.
             return [], growth
         data = chunk[: cut + 1]
         self.offset += len(data)
@@ -114,14 +159,30 @@ class Tail:
 # --------------------------------------------------------------------------- time
 
 
-def rec_ts(rec: dict) -> float | None:
-    ts = rec.get("timestamp")
-    if not ts:
+def _event_epoch(value) -> float | None:
+    # Agent logs use positive Unix seconds. Antigravity can emit the year-one
+    # sentinel as either a negative epoch or an unsigned protobuf varint.
+    if isinstance(value, (int, float)) and 0 < value < 253_402_300_800:
+        return value
+    return None
+
+
+def iso_epoch(value) -> float | None:
+    """ISO-8601 timestamp -> epoch seconds (tolerates a trailing Z)."""
+    if not value:
         return None
+    stamp = str(value).replace("Z", "+00:00")
+    # Python 3.9 and 3.10 only accept three or six fractional digits.
+    if sys.version_info < (3, 11) and stamp[19:20] == ".":
+        stamp = re.sub(r"(?<=\.)[0-9]+", lambda m: m[0][:6].ljust(6, "0"), stamp, count=1)
     try:
-        return datetime.fromisoformat(str(ts).replace("Z", "+00:00")).timestamp()
-    except ValueError:
+        return _event_epoch(datetime.fromisoformat(stamp).timestamp())
+    except (ValueError, TypeError, OverflowError, OSError):
         return None
+
+
+def rec_ts(rec: dict) -> float | None:
+    return iso_epoch(rec.get("timestamp"))
 
 
 def short_age(sec: float | None) -> str:
@@ -137,16 +198,26 @@ def short_age(sec: float | None) -> str:
     return f"{sec // 86400}d"
 
 
+def _local_time(epoch) -> datetime | None:
+    if _event_epoch(epoch) is None:
+        return None
+    try:
+        return datetime.fromtimestamp(epoch)
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 def clock(epoch: float | None, fmt: str = "%H:%M:%S") -> str:
-    if not epoch:
-        return "-"
-    return datetime.fromtimestamp(epoch).strftime(fmt)
+    local = _local_time(epoch)
+    return local.strftime(fmt) if local else "-"
 
 
 def num(n) -> str:
     if n is None:
         return "-"
     n = int(n)
+    if n >= 1_000_000_000:
+        return f"{n / 1e9:.2f}B"
     if n >= 1_000_000:
         return f"{n / 1e6:.1f}M"
     if n >= 1_000:
@@ -155,10 +226,15 @@ def num(n) -> str:
 
 
 def dwidth(text: str) -> int:
-    w = 0
-    for ch in text:
-        w += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
-    return w
+    if text.isascii():
+        return len(text)
+    return sum(char_width(ch) for ch in text)
+
+
+def char_width(ch):
+    if unicodedata.combining(ch) or ch in ("\u200d", "\ufe0f"):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
 
 
 def pad(text: str, width: int) -> str:
@@ -170,7 +246,7 @@ def clipw(text: str, width: int) -> str:
     out = []
     used = 0
     for ch in text:
-        w = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        w = char_width(ch)
         if used + w > width:
             break
         out.append(ch)
@@ -243,8 +319,12 @@ def describe_item(item: dict) -> tuple[str, str]:
 
 class Session:
     provider = "codex"
+    _token_fields = (
+        "input_tokens", "cached_input_tokens", "cache_write_input_tokens",
+        "output_tokens", "reasoning_output_tokens", "total_tokens",
+    )
 
-    def __init__(self, path: str, seed: int = SEED_BYTES):
+    def __init__(self, path: str, seed: int = SEED_BYTES, *, read_initial: bool = True):
         self.path = path
         self.tail = Tail(path, seed)
         self.id: str | None = None
@@ -266,6 +346,14 @@ class Session:
         self.last_turn: dict = {}
 
         self.totals: dict = {}
+        self.usage_by_model: dict[tuple, list[int]] = {}
+        self.daily_usage = {}
+        self._has_usage_records = False
+        self._seen_responses: set[str] = set()
+        self._last_snapshot: dict = {}
+        self._seen_snapshots: set[tuple] = set()
+        self._copied_history = False
+        self.history_complete = False
         self.ctx_tokens: int = 0
         self.ctx_window: int | None = None
         self.rate: dict = {}
@@ -298,15 +386,11 @@ class Session:
         self.errors: deque = deque(maxlen=4)
 
         self.tool_counts: Counter = Counter()
-        self.buckets: dict[int, int] = {}
+        self.buckets: dict[int, list[int]] = {}
         self.scan_pos = 0
         self.scan_end = 0
         self.scan_buckets: dict[int, int] = {}
         self.scan_tools: Counter = Counter()
-        self.scan_last_out = 0
-        self.last_in = 0
-        self.last_cached = 0
-        self.last_write = 0
         self.samples: deque = deque(maxlen=400)
         self.out_cum = 0
         self.step_tps: float | None = None
@@ -326,70 +410,64 @@ class Session:
         self.last_tps_ts = 0.0
         self.mtime: float = 0.0
         self.growth_seen = 0.0
-        try:
-            self.mtime = os.path.getmtime(path)
-        except OSError:
-            pass
-        self.scan_end = self.tail.offset
-        self.tail_start = self.tail.offset
-        self.bucket_floor = 0.0
-        # The tail starts mid-file on long logs: seed the cumulative counters from
-        # the last usage record before the window so the first delta is not the
-        # whole history.
-        self._seed_counters(self.tail.offset)
-        # identity and model live near the top of the file, outside the tail window
+        # Rebuild Codex accounting once, in chronological order. Cold and hot
+        # seeds change only how much UI detail to decode, never the totals.
+        self._seed = seed
+        self.tail.offset = 0
+        if not read_initial:  # An archive reader supplies the decompressed stream.
+            return
         try:
             with open(path, "rb") as fh:
-                head = fh.read(HEAD_BYTES)
-            for raw in head.split(b"\n")[:-1]:
-                if b'"session_meta"' not in raw and b'"turn_context"' not in raw:
-                    continue
-                try:
-                    self.apply(json.loads(raw))
-                except (ValueError, json.JSONDecodeError):
-                    continue
-        except OSError:
-            return
-        if self.last_prompt is None:
-            for raw in head.split(b"\n")[:-1]:
-                if b'"UserMessage"' not in raw:
-                    continue
-                try:
-                    rec = json.loads(raw)
-                except (ValueError, json.JSONDecodeError):
-                    continue
-                payload = rec.get("payload") or {}
-                item = payload.get("item") or {}
-                if payload.get("type") != "item_completed" or item.get("type") != "UserMessage":
-                    continue
-                body = ""
-                for c in item.get("content") or []:
-                    if isinstance(c, dict) and c.get("type") in ("text", "Text", "input_text"):
-                        body = c.get("text") or body
-                if body:
-                    self.last_prompt = body
-                    self.last_prompt_ts = rec_ts(rec)
-                    break
-
-    # -- ingest ------------------------------------------------------------
-    def poll(self) -> None:
-        lines, growth = self.tail.poll()
-        try:
-            self.mtime = os.path.getmtime(self.path)
+                stat = os.fstat(fh.fileno())
+                self._file_id = (stat.st_dev, stat.st_ino)
+                self.mtime = stat.st_mtime
+                self.tail.last_size = stat.st_size
+                detail_start = max(0, stat.st_size - seed)
+                for raw in fh:
+                    if not raw.endswith(b"\n"):
+                        break
+                    self.tail.offset += len(raw)
+                    if self.tail.offset <= detail_start:
+                        # Avoid decoding large tool results, images and prompts.
+                        head = raw[:256]
+                        if b'"response_item"' in head and not any(tag in head for tag in (
+                            b'"function_call"', b'"custom_tool_call"', b'"local_shell_call"',
+                        )):
+                            continue
+                        if b'"item_completed"' in head and b'"UserMessage"' not in head:
+                            continue
+                    self._read_record(raw)
+                self.history_complete = True
         except OSError:
             pass
-        # exponential moving average of write rate
-        inst = growth
-        self.bytes_per_s = inst if not self.bytes_per_s else 0.6 * self.bytes_per_s + 0.4 * inst
+
+    def _read_record(self, raw: bytes) -> None:
+        try:
+            rec = json.loads(raw)
+            if isinstance(rec, dict) and isinstance(rec.get("payload"), dict):
+                self.apply(rec)
+        except (ValueError, TypeError, AttributeError, OverflowError):
+            # A malformed event must not skip the rest of the appended chunk.
+            return
+
+    def poll(self) -> None:
+        try:
+            stat = os.stat(self.path)
+        except OSError:
+            return
+        if (not self.history_complete or stat.st_size < self.tail.offset
+                or self._file_id != (stat.st_dev, stat.st_ino)):
+            self.__init__(self.path, self._seed)
+            if not self.history_complete:
+                return
+        self.mtime = stat.st_mtime
+        lines, growth = self.tail.poll()
+        self.bytes_per_s = growth if not self.bytes_per_s else 0.6 * self.bytes_per_s + 0.4 * growth
         for raw in lines:
-            try:
-                rec = json.loads(raw)
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                continue
-            self.apply(rec)
+            self._read_record(raw)
         tps_now = self.window_tps()
-        if tps_now and 0 < tps_now < 400:
-            self.last_tps, self.last_tps_ts = tps_now, time.time()
+        if self.samples and tps_now and 0 < tps_now < 400:
+            self.last_tps, self.last_tps_ts = tps_now, self.samples[-1][0]
         if self.running and self.last_event and time.time() - self.last_event > 900:
             self.running = False
             self.turn_marker = "stalled"
@@ -402,17 +480,122 @@ class Session:
                 if not self.turn_start:
                     self.turn_start = self.events[0][0]
 
+    def _record_usage(self, ts, snapshot, usage, *, authoritative=False, response_id=None,
+                      model=None) -> None:
+        """Apply a single request, falling back to a delta for cumulative-only logs."""
+        def tokens(data):
+            values = {k: max(0, int(data.get(k) or 0)) for k in self._token_fields}
+            values["total_tokens"] = values["input_tokens"] + values["output_tokens"]
+            return values
+
+        snapshot = tokens(snapshot) if snapshot else {}
+        usage = tokens(usage) if usage else {}
+        if not (snapshot.get("total_tokens") or usage.get("total_tokens")):
+            return
+        if response_id:
+            if response_id in self._seen_responses:
+                return
+            self._seen_responses.add(response_id)
+        if authoritative and not self._has_usage_records:
+            self._has_usage_records = True
+            # A client can start writing usage records after an older token_count
+            # transcript. Keep its earlier requests if the new counter continues
+            # from them, but never charge a first snapshot twice.
+            if (self.totals and snapshot and (
+                    snapshot["total_tokens"] <= self.totals["total_tokens"]
+                    or (usage and snapshot["total_tokens"] - usage["total_tokens"]
+                        < self.totals["total_tokens"]))):
+                self.totals.clear()
+                self.turn_usage.clear()
+                self.usage_by_model.clear()
+                self.daily_usage.clear()
+                self.buckets.clear()
+                self.samples.clear()
+                self.prev_sample = None
+                self.step_tps = None
+                self.records = self.steps = self.out_cum = 0
+                self._last_snapshot.clear()
+            self._seen_snapshots.clear()
+        if snapshot:
+            signature = tuple(snapshot.values())
+            if signature in self._seen_snapshots:
+                return
+            self._seen_snapshots.add(signature)
+            if not usage.get("total_tokens"):
+                usage = {k: max(0, v - self._last_snapshot.get(k, 0)) for k, v in snapshot.items()}
+            self._last_snapshot = snapshot
+        elif not response_id and ts:
+            # A few older clients log last_token_usage without a cumulative
+            # counter. Only identical events at the same instant are replays.
+            signature = (ts, *usage.values())
+            if signature in self._seen_snapshots:
+                return
+            self._seen_snapshots.add(signature)
+        if not usage.get("total_tokens"):
+            return
+        inp, out = usage["input_tokens"], usage["output_tokens"]
+        cached = usage["cached_input_tokens"] = min(inp, usage["cached_input_tokens"])
+        write = usage["cache_write_input_tokens"] = min(inp - cached, usage["cache_write_input_tokens"])
+        for key, value in usage.items():
+            self.totals[key] = self.totals.get(key, 0) + value
+            self.turn_usage[key] = self.turn_usage.get(key, 0) + value
+        self.records += 1
+        self.steps += 1
+        self.prompt_tokens = self.totals["input_tokens"]
+        self.cached_tokens = self.totals["cached_input_tokens"]
+        self.cache_write_tokens = self.totals["cache_write_input_tokens"]
+        self.out_cum = self.totals["output_tokens"]
+        if inp:
+            self.ctx_tokens = inp
+            self.last_cache_pct = 100.0 * cached / inp
+        model = model or self.model or ""
+        key = (model, inp > 272_000)
+        version = _price_version(model, ts)
+        if version is not None:
+            key += (version,)
+        cell = self.usage_by_model.setdefault(key, [0, 0, 0, 0])
+        for i, value in enumerate((inp, cached, write, out)):
+            cell[i] += value
+
+        _add_daily_usage(self, ts, model, inp > 272_000, inp, cached, write, out, version=version)
+        if ts is None:
+            return
+        stamp = ts
+        self.add_bucket(stamp, out, cached, inp - cached - write, write)
+        if self.prev_sample:
+            dt = stamp - self.prev_sample[0]
+            if dt >= 1.5:
+                self.step_tps = (self.out_cum - self.prev_sample[1]) / dt
+        self.prev_sample = (stamp, self.out_cum)
+        if not self.samples and self.turn_start and self.turn_start < stamp:
+            self.samples.append((self.turn_start, self.out_cum - out))
+        record_output(self.samples, stamp, self.out_cum)
+
     def apply(self, rec: dict) -> None:
+        typ = rec.get("type")
+        p = rec.get("payload") or {}
         ts = rec_ts(rec)
+        if typ == "token_usage_record" and self.id and p.get("thread_id") not in (None, "", self.id):
+            return
+        if self._copied_history:
+            # Forked transcripts include the parent's previous turns, tool calls
+            # and sometimes token snapshots before the child's own settings.
+            if typ == "event_msg" and p.get("type") in ("turn_aborted", "thread_settings_applied"):
+                self._copied_history = False
+                if p["type"] == "turn_aborted":
+                    return
+            elif typ == "token_usage_record" and p.get("thread_id") == self.id:
+                self._copied_history = False
+            else:
+                return
         if ts:
             self.last_event = ts
             if self.first_ts is None:
                 self.first_ts = ts
-        typ = rec.get("type")
-        p = rec.get("payload") or {}
 
         if typ == "session_meta":
             if self.meta_done:  # forked threads embed the parent meta right after their own
+                self._copied_history = bool(p.get("id") and p["id"] != self.id)
                 return
             self.meta_done = True
             self.id = p.get("id") or p.get("session_id") or self.id
@@ -426,7 +609,13 @@ class Session:
             if isinstance(src, str):
                 self.origin = src
             elif isinstance(src, dict):
-                sub = (src.get("subagent") or {}).get("thread_spawn") or {}
+                subagent = src.get("subagent")
+                sub = (subagent.get("thread_spawn") or {}) if isinstance(subagent, dict) else {}
+                self.parent = self.parent or sub.get("parent_thread_id")
+                if isinstance(subagent, dict) and subagent.get("other") == "guardian":
+                    self.kind = "guardian_review"
+                elif self.parent and not p.get("thread_source"):
+                    self.kind = "subagent"
                 self.depth = sub.get("depth") or self.depth
                 self.agent_path = self.agent_path or sub.get("agent_path")
                 self.nickname = self.nickname or sub.get("agent_nickname")
@@ -451,40 +640,8 @@ class Session:
             return
 
         if typ == "token_usage_record":
-            self.records += 1
-            self.steps += 1
-            tu = p.get("turn_token_usage") or {}
-            th = p.get("thread_token_usage") or {}
-            if tu:
-                self.turn_usage = tu
-            if th:
-                self.totals = th
-                out = th.get("output_tokens") or 0
-                now = ts or time.time()
-                if self.prev_sample and out >= self.prev_sample[1]:
-                    d_out = out - self.prev_sample[1]
-                    d_t = now - self.prev_sample[0]
-                    if d_t >= 1.5:
-                        self.step_tps = d_out / d_t
-                self.prev_sample = (now, out)
-                inp = th.get("input_tokens") or 0
-                cached = th.get("cached_input_tokens") or 0
-                write = th.get("cache_write_input_tokens") or 0
-                d_in = max(0, inp - self.last_in)
-                d_cached = max(0, cached - self.last_cached)
-                d_write = max(0, write - self.last_write)
-                self.last_in, self.last_cached, self.last_write = inp, cached, write
-                self.cache_write_tokens = write
-                if out > self.out_cum:
-                    self.add_bucket(
-                        now,
-                        out=out - self.out_cum,
-                        cached=d_cached,
-                        uncached=max(0, d_in - d_cached),
-                        write=d_write,
-                    )
-                self.out_cum = max(self.out_cum, out)
-                self.samples.append((now, out))
+            self._record_usage(ts, p.get("thread_token_usage"), p.get("usage"),
+                               authoritative=True, response_id=p.get("response_id"), model=p.get("model"))
             return
 
         if typ == "event_msg":
@@ -495,10 +652,25 @@ class Session:
                 self.steps = 0
                 self.tools = 0
                 self.turns += 1
-                self.turn_start = p.get("started_at") or ts
+                self.turn_start = _event_epoch(p.get("started_at")) or ts
+                self.turn_usage = {}
+                self.step_tps = self.last_tps = None
+                self.last_tps_ts = 0.0
+                self.samples.clear()
+                self.prev_sample = (ts, self.out_cum) if ts else None
+                if self.prev_sample:
+                    self.samples.append(self.prev_sample)
+                self.last_kind = ""
                 self.ctx_window = p.get("model_context_window") or self.ctx_window
                 self.awaiting_tool = False
                 self.push(ts, ">", "turn started")
+            elif ptype == "thread_settings_applied":
+                self.model = (p.get("thread_settings") or {}).get("model") or self.model
+            elif ptype == "turn_aborted":
+                self.running = self.awaiting_tool = False
+                self.turn_marker = "aborted"
+                self.last_turn = {"end": ts, "out": self.turn_usage.get("output_tokens", 0)}
+                self.push(ts, "x", "turn aborted")
             elif ptype == "task_complete":
                 self.running = False
                 self.turn_marker = "completed"
@@ -511,35 +683,32 @@ class Session:
                 self.push(ts, "+", f"turn done in {short_age(dur)}" + (f", {tps:.1f} tok/s" if tps else ""))
             elif ptype == "token_count":
                 info = p.get("info") or {}
-                self.totals = info.get("total_token_usage") or self.totals
                 last = info.get("last_token_usage") or {}
-                tot = self.totals or {}
-                self.prompt_tokens = tot.get("input_tokens") or 0
-                self.cached_tokens = tot.get("cached_input_tokens") or 0
+                if not self._has_usage_records:
+                    self._record_usage(ts, info.get("total_token_usage"), last)
                 if last.get("input_tokens"):
                     self.last_cache_pct = 100.0 * (last.get("cached_input_tokens") or 0) / last["input_tokens"]
                 self.ctx_tokens = last.get("input_tokens") or self.ctx_tokens
                 self.ctx_window = info.get("model_context_window") or self.ctx_window
-                self.rate = p.get("rate_limits") or self.rate
-                if ts:
-                    self.rate_ts = ts
-                self.awaiting_tool = False
+                if p.get("rate_limits"):
+                    self.rate = p["rate_limits"]
+                    self.rate_ts = ts or self.rate_ts
             elif ptype == "item_completed":
                 item = p.get("item") or {}
                 kind = item.get("type") or "?"
                 glyph, text = describe_item(item)
                 start_ms = p.get("started_at_ms")
                 end_ms = p.get("completed_at_ms")
-                if isinstance(start_ms, (int, float)) and isinstance(end_ms, (int, float)):
-                    slot = {
-                        "Reasoning": "think",
-                        "CommandExecution": "tool",
-                        "LocalShellCall": "tool",
-                        "AgentMessage": "msg",
-                        "SubAgentActivity": "agent",
-                    }.get(kind)
-                    if slot:
+                slot = {
+                    "Reasoning": "think", "AgentMessage": "msg", "SubAgentActivity": "agent",
+                    "CommandExecution": "tool", "LocalShellCall": "tool", "FunctionCall": "tool",
+                    "CustomToolCall": "tool", "McpToolCall": "tool",
+                }.get(kind)
+                if slot:
+                    if isinstance(start_ms, (int, float)) and isinstance(end_ms, (int, float)):
                         self.timeline.append((start_ms / 1000.0, max(end_ms, start_ms) / 1000.0, slot))
+                    elif ts:
+                        self.timeline.append((ts, ts, slot))
                 if kind == "UserMessage":
                     body = ""
                     for c in item.get("content") or []:
@@ -547,9 +716,6 @@ class Session:
                             body = c.get("text") or body
                     if body:
                         self.last_prompt, self.last_prompt_ts = body, ts
-                elif kind in ("CommandExecution", "LocalShellCall"):
-                    self.tools += 1
-                    self.tool_counts["exec"] += 1
                 self.last_kind, self.last_kind_ts = kind, ts
                 if kind in ("CommandExecution", "LocalShellCall", "CustomToolCall", "FunctionCall", "McpToolCall"):
                     self.awaiting_tool = False
@@ -574,10 +740,21 @@ class Session:
 
         if typ == "response_item":
             ptype = p.get("type")
+            # Some rollouts only have point events. Do not invent durations
+            # across the potentially long gap between two transcript records.
+            if ts:
+                if ptype == "reasoning":
+                    self.timeline.append((ts, ts, "think"))
+                elif ptype in ("custom_tool_call", "function_call", "local_shell_call"):
+                    self.timeline.append((ts, ts, "tool"))
+                elif ptype == "agent_message" or (ptype == "message" and p.get("role") == "assistant"):
+                    self.timeline.append((ts, ts, "msg"))
             if ptype == "reasoning":
                 self.last_kind, self.last_kind_ts = "Reasoning", ts
             elif ptype in ("custom_tool_call", "function_call", "local_shell_call"):
-                name = p.get("name") or p.get("tool_name") or "tool"
+                name = p.get("name") or p.get("tool_name") or ("exec" if ptype == "local_shell_call" else "tool")
+                if name in ("exec", "exec_command", "shell", "shell_command"):
+                    self.tools += 1
                 self.tool_counts[str(name)[:24]] += 1
                 self.awaiting_tool = True
                 self.tool_state_ts = ts
@@ -610,24 +787,8 @@ class Session:
         self.events.append((ts or time.time(), glyph, text))
 
     # -- derived -----------------------------------------------------------
-    def window_tps(self, window: float = 60.0) -> float | None:
-        if self.samples and time.time() - self.samples[-1][0] > 150:
-            return None
-        if len(self.samples) < 2:
-            return self.step_tps or self.last_turn.get("tps")
-        now = self.samples[-1][0]
-        base = None
-        for t, c in self.samples:
-            if now - t <= window:
-                base = (t, c)
-                break
-        if not base:
-            base = (self.samples[0][0], self.samples[0][1])
-        dt = max(0.001, self.samples[-1][0] - base[0])
-        d_out = self.samples[-1][1] - base[1]
-        if dt < 1.0 or d_out <= 0:
-            return self.step_tps
-        return d_out / dt
+    def window_tps(self, window: float = 60.0, *, now=None) -> float | None:
+        return output_rate(self.samples, time.time() if now is None else now, window)
 
     def status(self, now: float) -> tuple[str, str, str]:
         """(level, glyph, label)."""
@@ -646,121 +807,17 @@ class Session:
             return "ok", ICONS["run"], f"working {short_age(now - (self.turn_start or now))}"
         if self.turn_marker == "stalled":
             return "warn", ICONS["wait"], f"stalled {short_age(idle_for)}"
+        if self.turn_marker == "aborted":
+            return "dim", ICONS["dead"], f"aborted {short_age(idle_for)} ago"
         if self.last_turn:
             return "dim", ICONS["done"], f"done {short_age(now - (self.last_turn.get('end') or now))} ago"
         return "dim", ICONS["idle"], f"idle {short_age(idle_for)}"
 
-    def _seed_counters(self, offset: int) -> None:
-        """Initialise cumulative token counters from the last usage record before *offset*."""
-        if offset <= 0:
-            return
-        chunk_size = 512 * 1024
-        floor = max(0, offset - 8 * 1024 * 1024)
-        end = offset
-        try:
-            with open(self.path, "rb") as fh:
-                while end > floor:
-                    start = max(floor, end - chunk_size)
-                    fh.seek(start)
-                    chunk = fh.read(end - start)
-                    for raw in reversed(chunk.splitlines()):
-                        if b'"token_usage_record"' not in raw:
-                            continue
-                        try:
-                            rec = json.loads(raw)
-                        except (json.JSONDecodeError, UnicodeDecodeError):
-                            continue
-                        thread = ((rec.get("payload") or {}).get("thread_token_usage")) or {}
-                        if not isinstance(thread, dict) or not thread:
-                            continue
-                        self.out_cum = int(thread.get("output_tokens") or 0)
-                        self.last_in = int(thread.get("input_tokens") or 0)
-                        self.last_cached = int(thread.get("cached_input_tokens") or 0)
-                        self.last_write = int(thread.get("cache_write_input_tokens") or 0)
-                        return
-                    end = start
-        except OSError:
-            return
-
-    def scan_chunk(self, budget: int = 2_000_000) -> bool:
-        """Extract historical buckets/tools from the part of the journal before the tail window."""
-        if self.scan_pos >= self.scan_end:
-            return False
-        end = min(self.scan_end, self.scan_pos + budget)
-        try:
-            with open(self.path, "rb") as fh:
-                fh.seek(self.scan_pos)
-                chunk = fh.read(end - self.scan_pos)
-        except OSError:
-            self.scan_pos = self.scan_end
-            return False
-        cut = chunk.rfind(b"\n")
-        if cut < 0:
-            self.scan_pos += len(chunk)
-            return self.scan_pos < self.scan_end
-        for raw in chunk[: cut + 1].splitlines():
-            if b'"token_usage_record"' in raw:
-                try:
-                    rec = json.loads(raw)
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    continue
-                ts = rec_ts(rec) or 0.0
-                thread = (rec.get("payload") or {}).get("thread_token_usage") or {}
-                out = thread.get("output_tokens") or 0
-                inp = thread.get("input_tokens") or 0
-                cached = thread.get("cached_input_tokens") or 0
-                write = thread.get("cache_write_input_tokens") or 0
-                if ts:
-                    d_out = max(0, out - self.scan_last_out)
-                    d_in = max(0, inp - getattr(self, "scan_last_in", 0))
-                    d_cached = max(0, cached - getattr(self, "scan_last_cached", 0))
-                    d_write = max(0, write - getattr(self, "scan_last_write", 0))
-                    if d_out or d_in or d_cached or d_write:
-                        bucket_add(
-                            self.scan_buckets,
-                            int(ts // 300 * 300),
-                            out=d_out,
-                            cached=d_cached,
-                            uncached=max(0, d_in - d_cached),
-                            write=d_write,
-                        )
-                self.scan_last_out = max(self.scan_last_out, out)
-                self.scan_last_in = max(getattr(self, "scan_last_in", 0), inp)
-                self.scan_last_cached = max(getattr(self, "scan_last_cached", 0), cached)
-                self.scan_last_write = max(getattr(self, "scan_last_write", 0), write)
-            elif b'"item_completed"' in raw:
-                try:
-                    rec = json.loads(raw)
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    continue
-                item = (rec.get("payload") or {}).get("item") or {}
-                kind = item.get("type")
-                if kind in ("CommandExecution", "LocalShellCall"):
-                    self.scan_tools["exec"] += 1
-                elif kind in ("CustomToolCall", "FunctionCall", "McpToolCall"):
-                    self.scan_tools[str(item.get("name") or kind)[:24]] += 1
-                elif kind == "SubAgentActivity":
-                    self.scan_tools["subagent"] += 1
-        self.scan_pos += cut + 1
-        return self.scan_pos < self.scan_end
-
     def add_bucket(
         self, ts: float, out: int = 0, cached: int = 0, uncached: int = 0, write: int = 0
     ) -> None:
-        if not (out or cached or uncached or write):
-            return
-        slot = int(ts // 300 * 300)
-        cell = self.buckets.get(slot)
-        if cell is None:
-            cell = [0, 0, 0, 0]
-            self.buckets[slot] = cell
-        cell[0] += out
-        cell[1] += cached
-        cell[2] += uncached
-        cell[3] += write
-        cutoff = ts - 7 * 86400
-        for key in [k for k in self.buckets if k < cutoff]:
-            del self.buckets[key]
+        if out or cached or uncached or write:
+            bucket_add(self.buckets, int(ts // 300 * 300), out, cached, uncached, write)
 
     def cache_pct(self) -> float | None:
         if self.prompt_tokens:
@@ -894,9 +951,11 @@ class Probe:
         if self.proc is None:
             self.next_at = 0.0
 
-    def tick(self, now: float) -> None:
+    def tick(self, now: float) -> bool:
+        """Return True only when a new readable result replaced the old one."""
         if self.proc is not None:
-            if self.proc.poll() is None:
+            status = self.proc.poll()
+            if status is None:
                 if now - self.started > self.timeout:
                     try:
                         self.proc.kill()
@@ -906,21 +965,21 @@ class Probe:
                     self.proc = None
                     self.checked = now
                     self.next_at = now + 60.0
-                return
+                return False
             try:
                 out = self.proc.stdout.read() or ""
             except (OSError, ValueError):
                 out = ""
             self.proc = None
             try:
-                parsed = self.parse(out)
+                parsed = self.parse(out) if status == 0 else None
                 if parsed is not None:
                     self.value = parsed
             except Exception:  # noqa: BLE001 - probe must never break the ui
                 parsed = None
             self.checked = now
             self.next_at = now + self.every
-            return
+            return parsed is not None
         if now >= self.next_at:
             try:
                 self.proc = subprocess.Popen(
@@ -936,41 +995,31 @@ class Probe:
             else:
                 self.started = now
                 self.next_at = now + 600.0
+        return False
 
 
-def iso_epoch(value) -> float | None:
-    """ISO-8601 timestamp -> epoch seconds (tolerates a trailing Z)."""
-    if not value:
-        return None
-    try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
-    except (ValueError, TypeError):
-        return None
-
-
-def reclaude_reset_epoch() -> float | None:
-    """Weekly reset timestamp from ReClaude's own usage cache (CLI does not print it)."""
+def _reclaude_week() -> dict:
+    """The org command reports a cached percentage, not a fresh sample."""
     try:
         with open(os.path.expanduser("~/.rec/claude/current"), "r", encoding="utf-8") as fh:
             account = fh.read().strip()
         if not account:
-            return None
+            return {}
         path = os.path.expanduser(f"~/.rec/claude/accounts/{account}/usage.json")
         with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
     except (OSError, ValueError):
-        return None
+        return {}
     usage = data.get("usage") or {}
     week = usage.get("seven_day") or {}
-    epoch = iso_epoch(week.get("resets_at"))
-    if epoch:
-        return epoch
-    for limit in usage.get("limits") or []:
-        if limit.get("kind") == "weekly_all":
-            epoch = iso_epoch(limit.get("resets_at"))
-            if epoch:
-                return epoch
-    return None
+    limit = next((item for item in usage.get("limits") or [] if item.get("kind") == "weekly_all"), {})
+    stamp = data.get("usage_updated_at_ms") or data.get("fetched_at_ms")
+    return {
+        "used": week.get("utilization", limit.get("percent")),
+        "resets_at": iso_epoch(week.get("resets_at")) or iso_epoch(limit.get("resets_at")),
+        "observed": _event_epoch(stamp / 1000) if isinstance(stamp, (int, float)) else None,
+        "scope": (data.get("account_uuid") or account, data.get("organization_uuid")),
+    }
 
 
 def pack_segments(segments: list, inner: int) -> list:
@@ -991,7 +1040,7 @@ def pack_segments(segments: list, inner: int) -> list:
             current = Line().add(" ")
             current.spans.extend(seg.spans)
         else:
-            current.add(sep, "dim")
+            current.add(sep, "grid")
             current.spans.extend(seg.spans)
     if current is not None:
         rows.append(current)
@@ -1002,7 +1051,7 @@ def parse_reclaude(text: str):
     """`reclaude org` prints: <org> <email> <plan> <owner>  7d NN%  bound"""
     import re
 
-    best = None
+    entries = []
     for line in text.splitlines():
         line = line.strip()
         if " 7d " not in line:
@@ -1015,12 +1064,18 @@ def parse_reclaude(text: str):
         plan = parts[2] if len(parts) > 2 else ""
         account = parts[1] if len(parts) > 1 else ""
         value = int(used.group(1)) if used else 0
-        if best is None or value > best["used"]:
-            best = {"used": value, "plan": plan, "account": account, "reset": bool(reset)}
-    if best is not None:
-        epoch = reclaude_reset_epoch()
-        if epoch:
-            best["resets_at"] = epoch
+        if value <= 100:
+            entries.append(dict(used=value, plan=plan, account=account, reset=bool(reset),
+                                selected=line.startswith("*")))
+    if not entries:
+        return None
+    # Only the selected binding owns the cache at claude/current.
+    best = next((entry for entry in entries if entry["selected"]), entries[0])
+    if (best["selected"] or len(entries) == 1) and not best["reset"]:
+        cached = _reclaude_week()
+        used = cached.get("used")
+        if isinstance(used, (int, float)) and 0 <= used <= 100 and abs(used - best["used"]) < 1:
+            best.update(cached)
     return best
 
 
@@ -1041,11 +1096,17 @@ def parse_agy_usage(text: str):
         windows: dict[str, float] = {}
         resets: dict[str, float] = {}
         for bucket in group.get("buckets") or []:
-            window = "weekly" if bucket.get("window") == "weekly" else "5h"
+            window = bucket.get("window")
             remaining = bucket.get("remaining_fraction")
-            if remaining is None:
+            if window not in ("weekly", "5h") or remaining is None:
                 continue
-            windows[window] = max(0.0, min(100.0, (1.0 - float(remaining)) * 100.0))
+            try:
+                remaining = float(remaining)
+            except (ValueError, TypeError):
+                continue
+            if not math.isfinite(remaining):
+                continue
+            windows[window] = max(0.0, min(100.0, (1.0 - remaining) * 100.0))
             reset = iso_epoch(bucket.get("reset_time"))
             if reset:
                 resets[window] = reset
@@ -1057,6 +1118,94 @@ def parse_agy_usage(text: str):
     return {"groups": out} if out else None
 
 
+QUOTA_SPANS = (2700, 5400, 7200, 14400)
+QUOTA_MIN_SPAN = 9 * 60
+
+
+def _quota_burn(points, now):
+    """Percent per hour from the shortest recent interval with enough history."""
+    recent = []
+    for stamp, used in points:
+        if not 0 <= now - stamp <= QUOTA_SPANS[-1]:
+            continue
+        if recent and used < recent[-1][1]:
+            recent.clear()  # A reset must not look like negative consumption.
+        recent.append((stamp, used))
+    if len(recent) < 2:
+        return None
+    end, value = recent[-1]
+    for span in QUOTA_SPANS:
+        for start, initial in recent:
+            if now - start <= span:
+                if end - start >= QUOTA_MIN_SPAN:
+                    return (value - initial) * 3600 / (end - start), value, end
+                break
+    return None
+
+
+class QuotaHistory:
+    """Short, independent histories for CLI quotas. Only the poll worker writes."""
+
+    def __init__(self, path):
+        self.path = path
+        self.samples = {}
+        try:
+            with open(path, encoding="utf-8") as fh:
+                for key, (reset, points) in json.load(fh).items():
+                    valid = [(t, p) for t, p in points if _event_epoch(t) and
+                             isinstance(p, (int, float)) and 0 <= p <= 100]
+                    if valid:
+                        self.samples[key] = (_event_epoch(reset), valid)
+        except (OSError, ValueError, TypeError, AttributeError):
+            self.samples.clear()
+
+    def observe(self, provider, reading, now):
+        """Annotate a newly parsed result before publishing it to the UI."""
+        dirty = False
+        if provider == "agy":
+            reading["observed"] = now
+            groups = reading["groups"]
+        else:
+            groups = [reading]
+        stamp = reading.get("observed")
+        if not stamp or not 0 <= now - stamp <= QUOTA_SPANS[-1]:
+            return
+        for group in groups:
+            rates = group["rates"] = {}
+            for window in (("weekly", "5h") if provider == "agy" else ("used",)):
+                used = group.get(window)
+                reset = (group.get("resets") or {}).get(window) or group.get("resets_at")
+                if used is None or (reset and reset <= now):
+                    continue
+                identity = [provider, reading.get("scope") or reading.get("account"),
+                            group.get("name") or group.get("short"), window]
+                key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:24]
+                previous, points = self.samples.get(key, (None, []))
+                if previous != reset or (points and used < points[-1][1] and stamp > points[-1][0]):
+                    points = []
+                if points and stamp < points[-1][0]:
+                    continue
+                if not points or stamp > points[-1][0]:
+                    points = [pt for pt in points if now - pt[0] <= QUOTA_SPANS[-1]]
+                    points.append((stamp, used))
+                    self.samples[key] = (reset, points)
+                    dirty = True
+                burn = _quota_burn(points, now)
+                if burn and burn[1] == used:
+                    rates[window] = burn[0]
+        if dirty:
+            self.samples = {k: v for k, v in self.samples.items()
+                            if 0 <= now - v[1][-1][0] <= QUOTA_SPANS[-1]}
+            try:
+                os.makedirs(os.path.dirname(self.path), exist_ok=True)
+                tmp = self.path + f".{os.getpid()}.tmp"
+                with open(tmp, "w", encoding="utf-8", opener=lambda p, f: os.open(p, f, 0o600)) as fh:
+                    json.dump(self.samples, fh, separators=(",", ":"))
+                os.replace(tmp, self.path)
+            except OSError:
+                pass  # Read-only installations still get in-memory predictions.
+
+
 # --------------------------------------------------------------------------- claude
 
 
@@ -1064,6 +1213,10 @@ AGY_ROOT = os.path.expanduser("~/.gemini/antigravity-cli")
 AGY_CONVERSATIONS = os.path.join(AGY_ROOT, "conversations")
 AGY_SUMMARIES = os.path.join(AGY_ROOT, "conversation_summaries.db")
 AGY_PRESENCE = os.path.join(AGY_ROOT, "presence")
+AGY_SIDE_QUESTION = 22  # trajectory_meta.trajectory_type for /btw
+# CORTEX_STEP_STATUS: unspecified, pending, running, generating, waiting, queued.
+AGY_PENDING = {0, 1, 2, 8, 9, 11}
+AGY_RUNNING = {"CASCADE_RUN_STATUS_RUNNING", "CASCADE_RUN_STATUS_BUSY"}
 
 
 def pb_varint(buf: bytes, i: int) -> tuple[int, int]:
@@ -1107,9 +1260,39 @@ def pb_fields(buf: bytes) -> list[tuple[int, bytes | int]]:
     return out
 
 
-AGY_MODEL_RE = re.compile(
-    rb"(?:gemini-[0-9][a-z0-9.\-]*|claude-(?:opus|sonnet|haiku)[a-z0-9.\-]*|gpt-[0-9][a-z0-9.\-]*)"
-)
+def _agy_wal_stamp(path: str) -> float:
+    try:
+        wal = os.stat(path + "-wal")
+    except FileNotFoundError:
+        return 0.0
+    return wal.st_mtime if wal.st_size else 0.0
+
+
+def agy_db_stamp(path: str) -> float:
+    """Uncheckpointed commits change the WAL without touching the main database."""
+    return max(os.path.getmtime(path), _agy_wal_stamp(path))
+
+
+def _agy_connect(path: str) -> sqlite3.Connection:
+    """Open a read-only SQLite snapshot, including live WAL transactions."""
+    from pathlib import Path
+
+    uri = Path(path).absolute().as_uri() + "?mode=ro"
+    conn = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+        # SQLite can defer opening -shm until the first schema access.
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        return conn
+    except sqlite3.Error as exc:
+        if conn is not None:
+            conn.close()
+        code = (getattr(exc, "sqlite_errorcode", 0) or 0) & 255
+        if code not in (sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_READONLY) or _agy_wal_stamp(path):
+            raise
+        # An archived WAL-mode file may have no sidecars and a read-only
+        # directory. Immutable ignores the WAL, so never use it on live data.
+        return sqlite3.connect(uri + "&immutable=1", uri=True, timeout=1.0)
 
 
 def pretty_model(model_id: str) -> str:
@@ -1134,19 +1317,21 @@ def agy_summaries() -> dict[str, dict]:
     if not os.path.exists(AGY_SUMMARIES):
         return out
     try:
-        conn = sqlite3.connect(f"file:{AGY_SUMMARIES}?mode=ro", uri=True, timeout=1.0)
-    except sqlite3.Error:
+        conn = _agy_connect(AGY_SUMMARIES)
+    except (OSError, sqlite3.Error):
         return out
     try:
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(conversation_summaries)")}
+        killed = "killed" if "killed" in columns else "0"
         rows = conn.execute(
             "select conversation_id, title, step_count, last_modified_time, workspace_uris, status, "
-            "parent_conversation_id, nesting_depth from conversation_summaries"
+            f"parent_conversation_id, nesting_depth, {killed} from conversation_summaries"
         ).fetchall()
     except sqlite3.Error:
         rows = []
     finally:
         conn.close()
-    for conv_id, title, steps, modified, workspace, status, parent, depth in rows:
+    for conv_id, title, steps, modified, workspace, status, parent, depth, killed in rows:
         cwd = ""
         try:
             uris = json.loads(workspace or "[]")
@@ -1154,16 +1339,13 @@ def agy_summaries() -> dict[str, dict]:
                 cwd = str(uris[0]).replace("file://", "")
         except ValueError:
             pass
-        mtime = 0.0
-        try:
-            mtime = datetime.fromisoformat(str(modified)).timestamp()
-        except (ValueError, TypeError):
-            pass
+        mtime = iso_epoch(modified) or 0.0
         out[str(conv_id)] = {
             "title": (title or "").strip(),
             "steps": int(steps or 0),
             "cwd": cwd,
             "status": status or "",
+            "killed": bool(killed),
             "parent": parent or None,
             "depth": int(depth or 0),
             "mtime": mtime,
@@ -1171,70 +1353,73 @@ def agy_summaries() -> dict[str, dict]:
     return out
 
 
-_AGY_LIVE = {"at": 0.0, "ids": set()}
-
-
-def agy_active_ids() -> set[str]:
-    """Conversations whose SQLite db is held open by a live agy process."""
-    now = time.time()
-    if now - _AGY_LIVE["at"] < 4.0:
-        return _AGY_LIVE["ids"]
-    live: set[str] = set()
-    try:
-        pids = [pid for pid in os.listdir("/proc") if pid.isdigit()]
-    except OSError:
-        pids = []
-    for pid in pids:
-        try:
-            with open(f"/proc/{pid}/comm", "r", encoding="utf-8") as fh:
-                if fh.read().strip() != "agy":
-                    continue
-            for fd in os.listdir(f"/proc/{pid}/fd"):
-                target = os.readlink(f"/proc/{pid}/fd/{fd}")
-                if "/antigravity-cli/conversations/" in target and target.endswith(".db"):
-                    live.add(os.path.basename(target)[: -len(".db")])
-        except OSError:
-            continue
-    _AGY_LIVE["at"] = now
-    _AGY_LIVE["ids"] = live
-    return live
-
-
-def agy_step_usage(meta: bytes) -> tuple[float, float, int, int, int, int]:
-    """(start, end, new input, output, context size, cached input) from a step metadata blob.
+def agy_step_usage(meta: bytes) -> tuple[float, float, dict[int, int], int | None]:
+    """Read timestamps, numeric ModelUsage fields and the generation reference.
 
     Field 1 is when the model request was created; fields 6/7/8/32 carry the
     completion timestamp of the step.
     """
     ts = 0.0
     completed = 0.0
-    tokens_in = 0
-    tokens_out = 0
-    context = 0
+    usage = {}
+    generation = None
     for field, value in pb_fields(meta):
         if not isinstance(value, bytes):
             continue
         if field == 1:
             for sub, inner in pb_fields(value):
-                if sub == 1 and isinstance(inner, int):
+                if sub == 1 and _event_epoch(inner) is not None:
                     ts = float(inner)
         elif field in (6, 7, 8, 32):
             for sub, inner in pb_fields(value):
-                if sub == 1 and isinstance(inner, int) and inner > completed:
+                if sub == 1 and _event_epoch(inner) is not None and inner > completed:
                     completed = float(inner)
         elif field == 9:
-            numbers: dict[int, int] = {}
-            for sub, inner in pb_fields(value):
-                if isinstance(inner, int):
-                    numbers[sub] = inner
-            tokens_in = numbers.get(2, 0) or tokens_in
-            tokens_out = numbers.get(3, 0) or tokens_out
-            context = numbers.get(5, 0) or context
-    if context < tokens_in:
-        context = tokens_in
+            usage = {k: v for k, v in pb_fields(value) if isinstance(v, int)}
+        elif field == 20:
+            # The protobuf default for an omitted index is generation zero.
+            index = dict(pb_fields(value)).get(3, 0)
+            if isinstance(index, int):
+                generation = index
     if completed and ts and completed < ts:
         completed = ts
-    return ts, completed, tokens_in, tokens_out, context, max(0, context - tokens_in)
+    return ts, completed, usage, generation
+
+
+def _agy_copied_step(meta, sid, directory, sources):
+    """Verify a foreign source_trajectory_step_info against the original step."""
+    if not meta or sid.encode() in meta:
+        return False
+    fields = dict(pb_fields(meta))
+    origin = fields.get(20)
+    if not isinstance(origin, bytes):
+        return False
+    ref = dict(pb_fields(origin))
+    source, idx = ref.get(4), ref.get(2, 0)
+    if (not isinstance(source, bytes) or not isinstance(idx, int)
+            or not re.fullmatch(rb"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", source)):
+        return False
+    try:
+        if source not in sources:
+            sources[source] = None
+            sources[source] = _agy_connect(os.path.join(directory, source.decode("ascii") + ".db"))
+        db = sources[source]
+        if db is None:
+            return False
+        row = db.execute("SELECT metadata FROM steps WHERE idx=?", (idx,)).fetchone()
+    except (OSError, sqlite3.Error):
+        return False
+    if not row or not row[0]:
+        return False
+    if row[0] == meta:
+        return True
+    # Some copies update surrounding metadata. Require the original request
+    # identity as well as identical usage, never just a timestamp or token sum.
+    usage = fields.get(9)
+    if not isinstance(usage, bytes) or dict(pb_fields(row[0])).get(9) != usage:
+        return False
+    ids = dict(pb_fields(usage))
+    return bool(ids.get(11) or ids.get(7))
 
 
 def agy_text_fields(buf: bytes, depth: int = 0) -> list[str]:
@@ -1374,13 +1559,26 @@ class AgySession:
         self.prev_sample: tuple[float, int] | None = None
         self.bytes_per_s = 0.0
         self.first_ts: float | None = None
-        self.last_event: float | None = summary.get("mtime") or None
+        self.last_event: float | None = _event_epoch(summary.get("mtime"))
         self.next_poll = 0.0
         self.last_tps: float | None = None
         self.last_tps_ts = 0.0
         self.mtime = 0.0
         self.seen_idx = -1
+        self.history_complete = False
+        self._pending_steps: set[int] = set()
+        self._model_names: dict[int, str] = {}
+        self._generations: dict[int, int] = {}
+        self._usage_by_id: dict[int, list[int]] = {}
+        self._is_side_question = False
+        self._side_start = None
+        self.parent_estimate = None
+        self.usage_by_model: dict[tuple[str, bool], list[int]] = {}
+        self.daily_usage = {}
         self.status_text = summary.get("status") or ""
+        self.finished = bool(summary.get("killed"))
+        self.summary_ts = self.last_event or 0.0
+        self.summary_steps = summary.get("steps") or 0
         self.rate: dict = {}
         self.rate_ts = 0.0
         self.plan = ""
@@ -1389,7 +1587,7 @@ class AgySession:
         self.approval = ""
         self.reviewer = ""
         self.instructions = ""
-        self.created = summary.get("mtime") or 0.0
+        self.created = self.summary_ts
         self.cli_version = ""
         self.turn_started = 0.0
         self.turn_marker = ""
@@ -1421,33 +1619,32 @@ class AgySession:
     def backfill(self, budget: int) -> None:
         """No transcript backfill needed: the step table is read incrementally."""
         self.backfill_done = True
-        self.turn_start = 0.0
-        self.cfg_window: int | None = None
-        self.plan = ""
-        self.effort = ""
-        self.sandbox = ""
-        self.approval = ""
-        self.reviewer = ""
-        self.instructions = ""
-        self.cli_version = ""
-        self.nickname = ""
-        self.agent_path = ""
-        self.last_turn: dict = {}
-        self.timeline: deque = deque(maxlen=4000)
-        self.cli = "antigravity"
-        self.network = ""
-        self.last_cache_pct: float | None = None
-        self.last_prompt = ""
-        self.last_prompt_ts = 0.0
-        self.backfill_pos = 0
-        self.backfill_end = 0
-        self.backfill_done = True
-        self.ctx_window = 1_000_000
-        self.ctx_window_note = "antigravity"
 
-    def backfill(self, budget: int) -> None:
-        """No transcript backfill needed: the step table is read incrementally."""
-        self.backfill_done = True
+    def refresh_activity(self, now, summary=None):
+        """An open handle is not evidence of work. Summaries can arrive after the DB."""
+        if summary is not None:
+            self.status_text = summary.get("status") or ""
+            self.finished = bool(summary.get("killed"))
+            self.summary_ts = _event_epoch(summary.get("mtime")) or 0.0
+            self.summary_steps = summary.get("steps") or 0
+            self.title = summary.get("title") or self.title
+            self.cwd = summary.get("cwd") or self.cwd
+            self.depth = summary.get("depth") or 0
+            self.parent = summary.get("parent") or self.parent
+            self.kind = "subagent" if self.parent else "user"
+        if self.finished:
+            self.running = False
+        elif self.status_text in AGY_RUNNING:
+            # The summary can lag hundreds of steps behind a busy child.
+            self.running = now - max(self.summary_ts, self.last_event or 0, self.mtime) < 900
+        elif self.status_text == "CASCADE_RUN_STATUS_IDLE":
+            # Only a new generation beyond this idle snapshot can supersede it.
+            self.running = bool(self._pending_steps and self.steps > self.summary_steps
+                                and (self.last_step_ts or 0) > self.summary_ts and now - self.mtime < 90)
+        elif self.status_text == "CASCADE_RUN_STATUS_CANCELING":
+            self.running = False
+        else:
+            self.running = bool(self.last_step_ts and now - self.last_step_ts < 45)
 
     # ---- presentation -------------------------------------------------
     def name(self) -> str:
@@ -1461,6 +1658,8 @@ class AgySession:
     def status(self, now: float) -> tuple[int, str, str]:
         age = now - (self.last_event or self.mtime or now)
         if self.running:
+            if self._pending_steps:
+                return 2, "*", f"generating {short_age(age)}"
             if self.awaiting_tool and self.last_kind == "exec":
                 label = (self.tool_label or "tool").split(" ")[0][:18]
                 return 2, "#", f"tool {label} {short_age(age)}"
@@ -1471,25 +1670,8 @@ class AgySession:
             return 0, "+", f"done {short_age(age)} ago"
         return 0, ".", "idle"
 
-    def window_tps(self, window: float = 60.0) -> float | None:
-        samples = list(self.samples)
-        if len(samples) < 2:
-            return self.step_tps
-        end = samples[-1][0]
-        if time.time() - end > 150:
-            return None
-        base = None
-        for t, c in samples:
-            if end - t <= window:
-                base = (t, c)
-                break
-        if base is None:
-            base = samples[0]
-        span = end - base[0]
-        delta = samples[-1][1] - base[1]
-        if span < 3 or delta <= 0:
-            return self.step_tps
-        return delta / span
+    def window_tps(self, window: float = 60.0, *, now=None) -> float | None:
+        return output_rate(self.samples, time.time() if now is None else now, window)
 
     def cache_pct(self) -> float | None:
         if self.prompt_tokens:
@@ -1512,64 +1694,114 @@ class AgySession:
         self.effort = tier.group(1) if tier else ""
 
     def _read_model(self, conn) -> None:
-        try:
-            rows = conn.execute("select data from gen_metadata order by idx desc limit 5").fetchall()
-        except sqlite3.Error:
+        if not conn.execute("select 1 from sqlite_master where name='gen_metadata'").fetchone():
             return
-        for (data,) in rows:
-            if not data:
+        # A generation blob can contain megabytes of prompts and tool text.
+        # Read one referenced generation per model id, not every prompt.
+        latest = conn.execute("select max(idx) from gen_metadata").fetchone()[0]
+        if latest is None:
+            return
+        indexes = {idx for code, idx in self._generations.items() if code not in self._model_names}
+        indexes.add(latest)
+        for index in sorted(indexes):
+            row = conn.execute("select data from gen_metadata where idx=?", (index,)).fetchone()
+            if not row or not row[0]:
                 continue
-            # field 28 = model actually used for this generation (with its effort tier)
-            for match in re.finditer(rb"\xe2\x01(.)", data, re.S):
-                length = match.group(1)[0]
-                raw = data[match.end() : match.end() + length].decode("utf-8", "ignore")
-                if re.fullmatch(r"[a-z0-9][a-z0-9.\-]+", raw or ""):
-                    self._apply_model(raw)
-                    return
-            ids = {m.decode("utf-8", "ignore") for m in AGY_MODEL_RE.findall(data)}
-            if len(ids) == 1:
-                self._apply_model(ids.pop())
-                return
+            outer = dict(pb_fields(row[0]))
+            payload = outer.get(1)
+            gen = dict(pb_fields(payload)) if isinstance(payload, bytes) else outer
+            # Model name lives at 1.19. Some earlier formats used field 28.
+            raw = gen.get(19) or gen.get(28) or outer.get(28)
+            if not isinstance(raw, bytes) or not re.fullmatch(rb"[a-z0-9][a-z0-9.\-]+", raw):
+                continue
+            name = raw.decode("ascii")
+            code = gen.get(3, 0)
+            if isinstance(code, int):
+                self._model_names[code] = pretty_model(name)
+            if index == latest:
+                self._apply_model(name)
 
     # ---- polling ------------------------------------------------------
     def poll(self) -> None:
         try:
-            mtime = os.path.getmtime(self.path)
-        except OSError:
-            return
-        if mtime == self.mtime and self.last_event:
-            return
-        self.mtime = mtime
-        try:
-            conn = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=1.0)
-        except sqlite3.Error:
-            return
-        count = self.steps
-        new_rows: list = []
-        try:
-            self._read_model(conn)
-            row = conn.execute("select max(idx), count(*) from steps").fetchone()
-            if not row:
+            mtime = agy_db_stamp(self.path)
+            if self.history_complete and mtime == self.mtime and not self._pending_steps:
                 return
-            max_idx, count = row
-            max_idx = -1 if max_idx is None else int(max_idx)
-            if max_idx <= self.seen_idx:
-                self.steps = int(count or 0)
-                return
-            new_rows = conn.execute(
+            conn = _agy_connect(self.path)
+        except (sqlite3.Error, OSError):
+            return
+        sources = {}
+        copied = set()
+        try:
+            conn.execute("BEGIN")
+            count = conn.execute("select count(*) from steps").fetchone()[0]
+            if not self.history_complete:
+                try:
+                    self._is_side_question = bool(conn.execute(
+                        "SELECT 1 FROM trajectory_meta WHERE trajectory_type=? LIMIT 1",
+                        (AGY_SIDE_QUESTION,)).fetchone())
+                except sqlite3.OperationalError:
+                    pass  # Some older databases have no trajectory type.
+            # A pending generation can receive its usage via UPDATE rather
+            # than INSERT. Revisit just those rows, even after later inserts.
+            pending = tuple(self._pending_steps)
+            where = "idx > ?"
+            if pending:
+                where += " or idx in (" + ",".join("?" for _ in pending) + ")"
+            rows = conn.execute(
                 "select idx, step_type, metadata, step_payload, status, error_details from steps "
-                "where idx > ? order by idx",
-                (self.seen_idx,),
-            ).fetchall()
-        except sqlite3.Error:
+                f"where {where} order by idx", (self.seen_idx, *pending),
+            )
             new_rows = []
+            for idx, kind, meta, payload, status, error in rows:
+                if _agy_copied_step(meta, self.id, os.path.dirname(self.path), sources):
+                    copied.add(idx)
+                    continue
+                ts, completed, usage, gen_idx = agy_step_usage(meta or b"")
+                if usage and gen_idx is not None:
+                    self._generations[usage.get(1, 0)] = gen_idx
+                new_rows.append((idx, kind, ts, completed, usage, payload, status, error))
+            if not self.history_complete or mtime != self.mtime or any(
+                    row[6] not in AGY_PENDING for row in new_rows):
+                self._read_model(conn)
+        except sqlite3.Error:
+            # A busy or uninitialized database is retryable even at the same mtime.
+            return
         finally:
             conn.close()
-        self.steps = int(count or 0)
-        for idx, step_type, meta, payload, step_status, error_detail in new_rows:
+            for source in sources.values():
+                if source is not None:
+                    source.close()
+        if copied:
+            self.seen_idx = max(self.seen_idx, max(copied))
+            self._pending_steps.difference_update(copied)
+            if self._is_side_question and not self.parent and len(sources) == 1:
+                self.parent = next(iter(sources)).decode("ascii")
+                self.kind = "subagent"
+        self.steps = count
+        for idx, step_type, ts, completed, usage, payload, step_status, error_detail in new_rows:
             self.seen_idx = max(self.seen_idx, int(idx))
-            ts, completed, tokens_in, tokens_out, context, cached = agy_step_usage(meta or b"")
             step_int = int(step_type or 0)
+            # An empty DB can precede the first step. Neither the summary's
+            # last-modified time nor the file mtime is a session start.
+            started = ts or completed
+            if started and (self.first_ts is None or started < self.first_ts):
+                self.first_ts = started
+            if self._is_side_question and self._side_start is None and (ts or completed):
+                self._side_start = ts or completed
+            if step_int in (15, 23, 101) and step_status in AGY_PENDING:
+                # GENERATING can already contain a model ID or partial counts.
+                # Only the terminal update owns the usage and one rate sample.
+                self._pending_steps.add(idx)
+                if ts or completed:
+                    self.last_step_ts = max(self.last_step_ts, ts or completed)
+                    self.last_event = max(self.last_event or 0, ts or completed)
+                continue
+            self._pending_steps.discard(idx)
+            # ModelUsage tracks new input, cache writes and reads separately.
+            tokens_in, tokens_out = usage.get(2, 0), usage.get(3, 0)
+            write, cached = usage.get(4, 0), usage.get(5, 0)
+            context = tokens_in + write + cached
             if step_int == 132:
                 tool, arg = agy_tool_call(payload or b"")
                 if tool:
@@ -1581,7 +1813,7 @@ class AgySession:
             glyph, label = agy_step_event(step_int, payload or b"")
             if int(step_type or 0) == 15 and tokens_out:
                 label = f"reply {tokens_out} tok"
-            when = completed or ts or time.time()
+            when = completed or ts or self.last_event or mtime
             step_kind = int(step_type or 0)
             if label and glyph != ".":
                 self.events.append((when, glyph, label[:110]))
@@ -1599,6 +1831,10 @@ class AgySession:
                 if self.turn_start and when > self.turn_start:
                     self.last_turn = {"start": self.turn_start, "end": when}
                 self.turn_start = when
+                self.samples.clear()
+                self.samples.append((when, self.out_cum))
+                self.step_tps = self.last_tps = None
+                self.last_tps_ts = 0.0
                 self.awaiting_tool = False
                 self.last_kind = "msg"
                 prompt_text = label if label and not label.startswith("user prompt") else ""
@@ -1635,31 +1871,205 @@ class AgySession:
                 self.tool_state_ts = when
                 self.last_kind = "exec"
                 self.timeline.append((when - max(1.0, gap), when, "tool"))
-            self.last_step_ts = when
-            if tokens_in or tokens_out:
+            self.last_step_ts = max(self.last_step_ts, when)
+            if context or tokens_out:
                 self.totals["input_tokens"] += context
                 self.totals["cached_input_tokens"] += cached
+                self.totals["cache_write_input_tokens"] += write
                 self.totals["output_tokens"] += tokens_out
+                self.totals["reasoning_output_tokens"] += usage.get(9, 0)
+                self.out_cum += tokens_out
                 self.prompt_tokens += context
                 self.cached_tokens += cached
+                self.cache_write_tokens += write
+                counts = self._usage_by_id.setdefault(usage.get(1, 0), [0, 0, 0, 0])
+                for i, value in enumerate((context, cached, write, tokens_out)):
+                    counts[i] += value
+                # Resolve numeric model IDs at read time, since generation
+                # metadata can arrive in a later SQLite transaction.
+                _add_daily_usage(self, completed or ts or None, usage.get(1, 0), False,
+                                 context, cached, write, tokens_out)
                 self.ctx_tokens = context
                 self.peak_ctx = max(self.peak_ctx, context)
                 self.last_cache_pct = (100.0 * cached / context) if context else None
-                if when > getattr(self, "bucket_floor", 0.0):
-                    bucket_add(
-                        self.buckets, int(when // 300 * 300), out=tokens_out, cached=cached, uncached=tokens_in
-                    )
-                    self.bucket_floor = when
-                self.samples.append((when, self.totals["output_tokens"]))
-            if not self.first_ts:
-                self.first_ts = when
+                # The step index is unique. Concurrent steps often share a second.
+                if completed or ts:
+                    bucket_add(self.buckets, int(when // 300 * 300), tokens_out, cached, tokens_in, write)
+                    # The first completed generation already has a measured
+                    # interval. Do not smear its output across an earlier pause.
+                    if ts and ts < when and (not self.samples or ts > self.samples[-1][0]):
+                        self.samples.append((ts, self.out_cum - tokens_out))
+                    record_output(self.samples, when, self.out_cum)
             self.last_event = max(self.last_event or 0, when)
 
-        if self.first_ts is None:
-            self.first_ts = self.last_event
+        # Generation metadata can arrive after its step. Resolve the per-model
+        # totals anew so a late mapping can fill in previously unknown prices.
+        missing_model = self._usage_by_id.keys() - self._model_names.keys()
+        if not missing_model:
+            self.parent_estimate = None
+        elif (self._is_side_question and self.parent and self._side_start is not None
+              and not self.parent_estimate):
+            self.parent_estimate = _parent_model_at(agy_model_history(self.parent), self._side_start)
+        self.usage_by_model = {}
+        for code, counts in self._usage_by_id.items():
+            model = self._model_names.get(code) or (self.parent_estimate or {}).get("model", "")
+            group = self.usage_by_model.setdefault((model, False), [0, 0, 0, 0])
+            for i, value in enumerate(counts):
+                group[i] += value
+        self.history_complete = True
+        self.mtime = mtime
+        self.refresh_activity(time.time())
         tps_now = self.window_tps()
         if tps_now and 0 < tps_now < 400:
-            self.last_tps, self.last_tps_ts = tps_now, time.time()
+            self.last_tps, self.last_tps_ts = tps_now, self.samples[-1][0]
+
+
+def agy_model_history(sid):
+    """Read the parent's metered requests in start order, including model switches."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", sid):
+        return []
+    path = os.path.join(AGY_CONVERSATIONS, sid + ".db")
+    parent = AgySession(path, {})
+    requests = []
+    try:
+        db = _agy_connect(path)
+        try:
+            db.execute("BEGIN")
+            for idx, meta in db.execute("SELECT idx, metadata FROM steps ORDER BY idx"):
+                created, end, usage, gen = agy_step_usage(meta or b"")
+                if not (created or end) or not any(usage.get(i) for i in (2, 3, 4, 5)):
+                    continue
+                code = usage.get(1, 0)
+                if gen is not None:
+                    parent._generations[code] = gen
+                requests.append((created or end, idx, code))
+            parent._read_model(db)
+        finally:
+            db.close()
+    except (OSError, sqlite3.Error):
+        return []
+    return [(ts, parent._model_names.get(code, "")) for ts, _, code in sorted(requests)]
+
+
+def _parent_model_at(timeline, started, hour=None):
+    # The relevant model is the one in use when the side question began,
+    # even if that request had not finished. Never use the parent's final model.
+    when = started if started is not None else hour
+    prior = next(((ts, model) for ts, model in reversed(timeline) if ts <= when), None)
+    if started is None:
+        # For old branches with no exact start, resolve only an unambiguous
+        # hour. A switch inside it would make either model speculative.
+        within = [(ts, model) for ts, model in timeline if hour <= ts < hour + 3600]
+        candidates = ([prior] if prior else []) + within
+        if len({model for _, model in candidates}) != 1:
+            return None
+        prior = candidates[0]
+    if not prior or not prior[1]:
+        return None
+    return {"model": prior[1], "request_at": prior[0], "basis": "started" if started is not None else "hour"}
+
+
+def estimate_agy_branches(history):
+    """Attach parent-model evidence only to deduplicated, model-less branches."""
+    timelines = {}
+    updated = 0
+    for key, entry in history.sessions.items():
+        proof = entry.get("reconciliation") or {}
+        parent = proof.get("parent")
+        if (not key.startswith("agy:") or not parent or proof.get("model_estimate")
+                or "daily_usage" in entry or not entry.get("hourly")):
+            continue
+        if parent not in timelines:
+            timelines[parent] = agy_model_history(parent)
+        estimate = _parent_model_at(timelines[parent], proof.get("started"), min(map(int, entry["hourly"])))
+        if estimate:
+            proof["model_estimate"] = estimate
+            updated += 1
+    history.dirty |= bool(updated)
+    return updated
+
+
+def discover_agy_transcripts() -> list[tuple[float, str, str, None]]:
+    """Find archived full transcripts that lack an authoritative SQLite steps table."""
+    from pathlib import Path
+
+    found = []
+    for path in Path(AGY_ROOT, "brain").glob("*/.system_generated/logs/transcript_full.jsonl"):
+        sid = path.parents[2].name
+        db = os.path.join(AGY_CONVERSATIONS, sid + ".db")
+        try:
+            stat = path.stat()
+            if not stat.st_size:
+                continue
+            if os.path.exists(db):
+                conn = _agy_connect(db)
+                try:
+                    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='steps'").fetchone():
+                        continue
+                finally:
+                    conn.close()
+            found.append((stat.st_mtime, str(path), sid, None))
+        except (OSError, sqlite3.Error):
+            # A busy or unreadable DB is not evidence that its steps are missing.
+            continue
+    return found
+
+
+def load_agy_transcript(path: str) -> AgySession:
+    """Recover one archived session from step metadata. Do not load truncated mirrors."""
+    from pathlib import Path
+
+    sess = AgySession(path, {})
+    sess.id = Path(path).parents[2].name
+    sess.mtime = os.path.getmtime(path)
+    # Keep only the final metadata for each step, never prompts or arguments.
+    steps = {}
+    with open(path, "rb") as stream:
+        for raw in stream:
+            if not raw.strip():
+                continue
+            row = json.loads(raw)
+            idx = row["step_index"]
+            counts = tuple(int(row.get(k) or 0) for k in (
+                "input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens"
+            ))
+            if min(counts) < 0:
+                raise ValueError("negative transcript usage")
+            # Checkpoints, failed and cancelled requests can also have usage.
+            # An unknown model must stay unpriced even in a mixed-model session.
+            model = row.get("model") or ""
+            stamp = iso_epoch(row.get("completed_at")) or iso_epoch(row.get("created_at"))
+            calls = [c["name"] for c in row.get("tool_calls") or [] if isinstance(c, dict) and c.get("name")]
+            steps[idx] = (stamp, model, counts, calls)
+
+    sess.steps = len(steps)
+    for stamp, raw_model, counts, calls in steps.values():
+        sess.tool_counts.update(calls)
+        if not any(counts):
+            continue
+        if stamp is None:
+            raise ValueError("undated transcript usage")
+        fresh, cached, write, out = counts
+        prompt = fresh + cached + write
+        model = pretty_model(raw_model)
+        sess._apply_model(raw_model)
+        group = sess.usage_by_model.setdefault((model, False), [0, 0, 0, 0])
+        for i, value in enumerate((prompt, cached, write, out)):
+            group[i] += value
+        sess.prompt_tokens += prompt
+        sess.cached_tokens += cached
+        sess.cache_write_tokens += write
+        sess.out_cum += out
+        sess.first_ts = min(sess.first_ts or stamp, stamp)
+        sess.last_event = max(sess.last_event or stamp, stamp)
+        bucket_add(sess.buckets, int(stamp // 300 * 300), out, cached, fresh, write)
+        _add_daily_usage(sess, stamp, model, False, prompt, cached, write, out)
+    sess.tools = sum(sess.tool_counts.values())
+    sess.totals.update(input_tokens=sess.prompt_tokens, cached_input_tokens=sess.cached_tokens,
+                       cache_write_input_tokens=sess.cache_write_tokens, output_tokens=sess.out_cum)
+    # A transcript with no usage cannot replace a previously recorded total.
+    sess.history_complete = bool(sess.daily_usage)
+    return sess
 
 
 class ClaudeSession:
@@ -1672,6 +2082,7 @@ class ClaudeSession:
         parent: str | None = None,
         seed: int = SEED_BYTES,
         ctx_window: int | None = None,
+        owners: dict | None = None,
     ):
         self.path = path
         self.provider = provider
@@ -1718,23 +2129,17 @@ class ClaudeSession:
         self.cached_tokens = 0
         self.cache_write_tokens = 0
         self.last_cache_pct: float | None = None
-        self.tail_prompt = 0
-        self.tail_cached = 0
-        self.tail_write = 0
-        self.tail_write_1h = 0
-        self.tail_out = 0
-        self.bf_prompt = 0
-        self.bf_cached = 0
-        self.bf_write = 0
-        self.bf_write_1h = 0
-        self.bf_out = 0
-        self.bf_steps = 0
         self.cache_write_1h_tokens = 0
-        self.msg_seen: dict[str, tuple[int, int, int, int, int]] = {}
+        self.usage_by_model: dict[tuple[str, bool], list[int]] = {}
+        self.daily_usage = {}
+        self.hour_writes: Counter = Counter()
+        self.msg_seen: dict[str, tuple[tuple[int, ...], float | None, tuple[str, bool]]] = {}
         self.msg_done: set[str] = set()
-        self.backfill_pos = 0
-        self.backfill_end = max(0, self.tail.offset)
-        self.backfill_done = self.backfill_end == 0
+        self._tool_ids: set = set()
+        self._owners = owners if owners is not None else {}
+        self._indexed_sources: set[str] = set()
+        self._seed = seed
+        self.history_complete = self.backfill_done = False
 
         self.steps = 0
         self.tools = 0
@@ -1763,15 +2168,8 @@ class ClaudeSession:
         self.errors: deque = deque(maxlen=4)
 
         self.tool_counts: Counter = Counter()
-        self.buckets: dict[int, int] = {}
-        self.scan_pos = 0
-        self.scan_end = 0
-        self.scan_buckets: dict[int, int] = {}
-        self.scan_tools: Counter = Counter()
-        self.scan_ids: set[str] = set()
-        self.last_in = 0
-        self.last_cached = 0
-        self.last_write = 0
+        self.buckets: dict[int, list[int]] = {}
+        self.scan_pos = self.scan_end = 0
         self.samples: deque = deque(maxlen=400)
         self.out_cum = 0
         self.step_tps: float | None = None
@@ -1783,34 +2181,108 @@ class ClaudeSession:
         self.next_poll = 0.0
         self.last_tps: float | None = None
         self.last_tps_ts = 0.0
-        self.scan_end = self.tail.offset
-        self.tail_start = self.tail.offset
-        self.bucket_floor = 0.0
         self.mtime = 0.0
+        self.tail.offset = 0
+        # Start at a record boundary. One pass supplies pricing, charts and
+        # history, so a changing tail window cannot drop or repeat a request.
         try:
-            self.mtime = os.path.getmtime(path)
+            with open(path, "rb") as fh:
+                stat = os.fstat(fh.fileno())
+                self._file_id = (stat.st_dev, stat.st_ino)
+                self.mtime = stat.st_mtime
+                self.tail.last_size = stat.st_size
+                detail_start = max(0, stat.st_size - seed)
+                for raw in fh:
+                    if not raw.endswith(b"\n"):
+                        break
+                    self.tail.offset += len(raw)
+                    if self.tail.offset <= detail_start:
+                        # Large tool results and progress records contain no
+                        # billable assistant message.
+                        head = raw[:1024]
+                        if b'"tool_result"' in head or b'"progress"' in head:
+                            if b'"usage"' not in raw and b'"tool_use"' not in head:
+                                continue
+                    self._read_record(raw)
+                self.history_complete = self.backfill_done = True
         except OSError:
             pass
 
-    # -- ingest ------------------------------------------------------------
-    def poll(self) -> None:
-        lines, growth = self.tail.poll()
+    def _read_record(self, raw: bytes) -> None:
         try:
-            self.mtime = os.path.getmtime(self.path)
+            rec = json.loads(raw)
+            if isinstance(rec, dict):
+                self.apply(rec)
+        except (ValueError, TypeError, AttributeError, OverflowError):
+            return
+
+    def poll(self) -> None:
+        try:
+            stat = os.stat(self.path)
         except OSError:
-            pass
+            return
+        if (not self.history_complete or stat.st_size < self.tail.offset
+                or self._file_id != (stat.st_dev, stat.st_ino)):
+            self.__init__(self.path, self.provider, self.parent, self._seed, self.cfg_window, self._owners)
+            if not self.history_complete:
+                return
+        self.mtime = stat.st_mtime
+        lines, growth = self.tail.poll()
         self.bytes_per_s = growth if not self.bytes_per_s else 0.6 * self.bytes_per_s + 0.4 * growth
         for raw in lines:
-            try:
-                rec = json.loads(raw)
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                continue
-            self.apply(rec)
-        if self.last_event:
-            self.running = (time.time() - self.last_event) < 150
+            self._read_record(raw)
+        self.running = bool(not self.finished and self.last_event and time.time() - self.last_event < 150)
         tps_now = self.window_tps()
-        if tps_now and 0 < tps_now < 400:
-            self.last_tps, self.last_tps_ts = tps_now, time.time()
+        if self.samples and tps_now and 0 < tps_now < 400:
+            self.last_tps, self.last_tps_ts = tps_now, self.samples[-1][0]
+
+    def _index_source(self, source: str) -> None:
+        """If a fork loads first, verify its original's actual request IDs."""
+        self._indexed_sources.add(source)
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", source):
+            return
+        path = os.path.join(os.path.dirname(self.path), source + ".jsonl")
+        try:
+            with open(path, "rb") as fh:
+                for raw in fh:
+                    if b'"assistant"' not in raw or (self.provider != "opclaude" and b'"requestId"' not in raw):
+                        continue
+                    try:
+                        rec = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if not isinstance(rec, dict) or rec.get("type") != "assistant":
+                        continue
+                    msg = rec.get("message")
+                    if not isinstance(msg, dict) or not msg.get("id"):
+                        continue
+                    rid = rec.get("requestId")
+                    if not rid and self.provider != "opclaude":
+                        continue
+                    key = (msg.get("model") or "", msg["id"])
+                    self._owners.setdefault(key, {}).setdefault(rid, source)
+        except OSError:
+            pass  # A standalone archived fork must retain its own available usage.
+
+    def _owns_request(self, rec: dict, msg: dict) -> bool:
+        mid, rid = msg.get("id"), rec.get("requestId")
+        # Older OpClaude exports omit requestId but preserve message.id and
+        # requestSessionId when a fork copies its parent's assistant messages.
+        if not mid or (not rid and self.provider != "opclaude"):
+            return True
+        key = (msg.get("model") or "", mid)
+        # Claude rewrites sessionId/agentId on fork, but preserves requestSessionId
+        # on a root copy and parentAgentId in a subagent's metadata.
+        source = rec.get("requestSessionId")
+        if self.parent:
+            agent = self.meta.get("parentAgentId")
+            source = "agent-" + str(agent).removeprefix("agent-") if agent else None
+        if source and source != self.id and source not in self._indexed_sources:
+            if self._owners.get(key, {}).get(rid) == source:
+                self._indexed_sources.add(source)
+            else:
+                self._index_source(source)
+        return self._owners.setdefault(key, {}).setdefault(rid, self.id) == self.id
 
     def apply(self, rec: dict) -> None:
         ts = rec_ts(rec)
@@ -1839,69 +2311,35 @@ class ClaudeSession:
             msg = rec.get("message") or {}
             usage = msg.get("usage") or {}
             blocks = [c for c in (msg.get("content") or []) if isinstance(c, dict)]
-            kinds = {b.get("type") for b in blocks}
+            if not self._owns_request(rec, msg):
+                return
             model = msg.get("model")
             if model and model != "<synthetic>":
                 self.model = model
-            mid = msg.get("id") or rec.get("uuid") or ""
+            mid = msg.get("id") or rec.get("uuid") or rec.get("requestId")
             if usage:
-                d_prompt, d_cached, d_write, d_out, d_write_1h, fresh = self._accumulate(mid, usage)
-                self.tail_prompt += d_prompt
-                self.tail_cached += d_cached
-                self.tail_write += d_write
-                self.tail_write_1h += d_write_1h
-                self.tail_out += d_out
-                self.prompt_tokens = self.bf_prompt + self.tail_prompt
-                self.cached_tokens = self.bf_cached + self.tail_cached
-                self.cache_write_tokens = self.bf_write + self.tail_write
-                self.cache_write_1h_tokens = self.bf_write_1h + self.tail_write_1h
-                out = usage.get("output_tokens") or 0
-                prompt = (
-                    (usage.get("input_tokens") or 0)
-                    + (usage.get("cache_read_input_tokens") or 0)
-                    + (usage.get("cache_creation_input_tokens") or 0)
-                )
-                if prompt:
-                    self.last_cache_pct = 100.0 * (usage.get("cache_read_input_tokens") or 0) / prompt
-                if fresh:
-                    stamp = ts or time.time()
-                    if stamp > getattr(self, "bucket_floor", 0.0):
-                        self.add_bucket(
-                            stamp,
-                            out=out,
-                            cached=usage.get("cache_read_input_tokens") or 0,
-                            uncached=usage.get("input_tokens") or 0,
-                            write=usage.get("cache_creation_input_tokens") or 0,
-                        )
-                        self.bucket_floor = stamp
-                    self.out_cum += out
-                    self.ctx_tokens = prompt
-                    if prompt > self.peak_ctx:
-                        self.peak_ctx = prompt
-                    now = ts or time.time()
-                    if self.prev_sample and self.out_cum >= self.prev_sample[1]:
-                        d_gap = now - self.prev_sample[0]
-                        d_delta = self.out_cum - self.prev_sample[1]
-                        if d_gap >= 1.5:
-                            self.step_tps = d_delta / d_gap
-                    self.prev_sample = (now, self.out_cum)
-                    self.samples.append((now, self.out_cum))
-                else:
-                    self.out_cum += d_out
-                    self.ctx_tokens = prompt or self.ctx_tokens
-                self.totals = self._merged_totals()
-            if not mid or mid in self.msg_done:
-                return
-            self.msg_done.add(mid)
-            self.steps += 1
-            self.records += 1
-            if "tool_use" in kinds:
-                n = sum(1 for b in blocks if b.get("type") == "tool_use")
-                self.tools += n
-                for b in blocks:
-                    if b.get("type") == "tool_use":
-                        self.tool_counts[str(b.get("name") or "tool")[:24]] += 1
-                names = [b.get("name") for b in blocks if b.get("type") == "tool_use"]
+                self._accumulate(mid, usage, self.model or "", ts)
+            fresh = not mid or mid not in self.msg_done
+            if fresh:
+                if mid:
+                    self.msg_done.add(mid)
+                self.steps += 1
+                self.records += 1
+            # A single message can contain text and many tool blocks on
+            # different JSONL lines. Message deduplication must not hide tools.
+            names = []
+            for index, block in enumerate(blocks):
+                if block.get("type") != "tool_use":
+                    continue
+                identifier = block.get("id") or (rec.get("uuid") or mid, index)
+                if identifier in self._tool_ids:
+                    continue
+                self._tool_ids.add(identifier)
+                name = str(block.get("name") or "tool")[:24]
+                names.append(name)
+                self.tool_counts[name] += 1
+                self.tools += 1
+            if names:
                 self.awaiting_tool = True
                 self.tool_state_ts = ts
                 self.tool_label = ",".join(n for n in names if n)[:20]
@@ -1909,15 +2347,16 @@ class ClaudeSession:
                 self.last_kind_ts = ts
                 self.timeline.append((self._seg_start(ts), ts or 0, "tool"))
                 self.push(ts, ICONS["tool"], "tool " + self.tool_label)
-            else:
+            elif fresh:
                 self.awaiting_tool = False
+                kinds = {b.get("type") for b in blocks}
                 self.last_kind = "text" if "text" in kinds else "thinking" if "thinking" in kinds else "assistant"
                 self.last_kind_ts = ts
                 text = " ".join(b.get("text") or "" for b in blocks if b.get("type") == "text")
                 if text:
                     self.replies.append((ts or 0, text))
                     self.push(ts, ICONS["msg"], "reply: " + clip(text, 80))
-                self.timeline.append((self._seg_start(ts), ts or 0, "think"))
+                self.timeline.append((self._seg_start(ts), ts or 0, "msg" if text else "think"))
             return
 
         if typ == "user":
@@ -1935,102 +2374,78 @@ class ClaudeSession:
             if text:
                 self.last_prompt, self.last_prompt_ts = text, ts
                 self.turns += 1
+                self.samples.clear()
+                self.prev_sample = (ts, self.out_cum) if ts else None
+                if self.prev_sample:
+                    self.samples.append(self.prev_sample)
+                self.step_tps = self.last_tps = None
+                self.last_tps_ts = 0.0
                 self.push(ts, ICONS["run"], "prompt: " + clip(text, 70))
             return
 
-    def _accumulate(self, mid: str, usage: dict) -> tuple[int, int, int, int, int, bool]:
-        """Claude logs the same message several times while streaming: count only growth."""
-        inp = usage.get("input_tokens") or 0
-        read = usage.get("cache_read_input_tokens") or 0
-        write = usage.get("cache_creation_input_tokens") or 0
-        out = usage.get("output_tokens") or 0
-        prompt = inp + read + write
-        create = usage.get("cache_creation") or {}
-        write_1h = create.get("ephemeral_1h_input_tokens") or 0
-        prev = self.msg_seen.get(mid)
-        if prev is None:
-            if len(self.msg_seen) > 20000:
-                self.msg_seen.clear()
-                self.msg_done.clear()
-            self.msg_seen[mid] = (prompt, read, write, out, write_1h)
-            return prompt, read, write, out, write_1h, True
-        d = (
-            max(0, prompt - prev[0]),
-            max(0, read - prev[1]),
-            max(0, write - prev[2]),
-            max(0, out - prev[3]),
-            max(0, write_1h - prev[4]),
-        )
-        self.msg_seen[mid] = (
-            max(prev[0], prompt),
-            max(prev[1], read),
-            max(prev[2], write),
-            max(prev[3], out),
-            max(prev[4], write_1h),
-        )
-        return d[0], d[1], d[2], d[3], d[4], False
+    def _accumulate(self, mid: str | None, usage: dict, model: str, stamp: float | None) -> None:
+        """Count growth per message, using the same deltas everywhere."""
+        raw, cached, write, out = (max(0, int(usage.get(k) or 0)) for k in (
+            "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"
+        ))
+        creation = usage.get("cache_creation") or {}
+        hour = min(write, max(0, int(creation.get("ephemeral_1h_input_tokens") or 0)))
+        values = (raw, cached, write, out, hour)
+        previous, started, previous_key = self.msg_seen.get(mid, ((0, 0, 0, 0, 0), stamp, None))
+        delta = tuple(max(0, value - old) for value, old in zip(values, previous))
+        if not any(delta):
+            return
+        updated = tuple(old + extra for old, extra in zip(previous, delta))
+        # The whole request, including cache reads and writes, determines the tier.
+        key = (model, price_key(model) == "claude-haiku-5-5" and sum(updated[:3]) > 100_000)
+        if mid:
+            self.msg_seen[mid] = (updated, started, key)
+        self.ctx_tokens = raw + cached + write
+        self.peak_ctx = max(self.peak_ctx, self.ctx_tokens)
+        if self.ctx_tokens:
+            self.last_cache_pct = 100.0 * cached / self.ctx_tokens
 
-    def _merged_totals(self) -> dict:
-        out = self.bf_out + self.tail_out
-        return {
+        raw, cached, write, out, hour = delta
+        prompt = raw + cached + write
+        self.prompt_tokens += prompt
+        self.cached_tokens += cached
+        self.cache_write_tokens += write
+        self.cache_write_1h_tokens += hour
+        self.out_cum += out
+        self.totals = {
             "input_tokens": self.prompt_tokens,
             "cached_input_tokens": self.cached_tokens,
-            "output_tokens": out,
-            "total_tokens": self.prompt_tokens + out,
+            "cache_write_input_tokens": self.cache_write_tokens,
+            "output_tokens": self.out_cum,
+            "total_tokens": self.prompt_tokens + self.out_cum,
         }
+        # A late stream fragment can move the entire request up a tier.
+        if previous_key is not None and previous_key != key:
+            self._price_usage(started, previous_key, tuple(-v for v in previous), -1)
+            self._price_usage(started, key, updated, 1)
+        else:
+            self._price_usage(started, key, delta, int(previous_key is None))
+        if stamp is None:
+            return
+        bucket_add(self.buckets, int(stamp // 300 * 300), out, cached, raw, write)
+        if self.prev_sample:
+            gap = stamp - self.prev_sample[0]
+            if gap >= 1.5:
+                self.step_tps = (self.out_cum - self.prev_sample[1]) / gap
+        self.prev_sample = (stamp, self.out_cum)
+        record_output(self.samples, stamp, self.out_cum)
 
-    def backfill(self, budget: int = 2_000_000) -> None:
-        """Fold the part of the transcript that predates the tail window into the totals."""
-        if self.backfill_done:
-            return
-        remaining = self.backfill_end - self.backfill_pos
-        if remaining <= 0:
-            self.backfill_done = True
-            return
-        try:
-            with open(self.path, "rb") as fh:
-                fh.seek(self.backfill_pos)
-                chunk = fh.read(min(budget, remaining))
-        except OSError:
-            self.backfill_done = True
-            return
-        cut = chunk.rfind(b"\n")
-        if cut < 0:
-            self.backfill_pos += len(chunk)
-            return
-        added = 0
-        for raw in chunk[: cut + 1].splitlines():
-            if b'"usage"' not in raw:
-                continue
-            try:
-                rec = json.loads(raw)
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                continue
-            if rec.get("type") != "assistant":
-                continue
-            msg = rec.get("message") or {}
-            usage = msg.get("usage") or {}
-            if not usage:
-                continue
-            mid = msg.get("id") or rec.get("uuid") or ""
-            d_prompt, d_cached, d_write, d_out, d_write_1h, fresh = self._accumulate(mid, usage)
-            self.bf_prompt += d_prompt
-            self.bf_cached += d_cached
-            self.bf_write += d_write
-            self.bf_write_1h += d_write_1h
-            self.bf_out += d_out
-            if fresh:
-                self.bf_steps += 1
-            added += 1
-        _ = added
-        self.backfill_pos += cut + 1
-        self.prompt_tokens = self.bf_prompt + self.tail_prompt
-        self.cached_tokens = self.bf_cached + self.tail_cached
-        self.cache_write_tokens = self.bf_write + self.tail_write
-        self.cache_write_1h_tokens = self.bf_write_1h + self.tail_write_1h
-        self.totals = self._merged_totals()
-        if self.backfill_pos >= self.backfill_end:
-            self.backfill_done = True
+    def _price_usage(self, started, key, counts, requests):
+        raw, cached, write, out, hour = counts
+        prompt = raw + cached + write
+        group = self.usage_by_model.setdefault(key, [0, 0, 0, 0])
+        for i, count in enumerate((prompt, cached, write, out)):
+            group[i] += count
+        self.hour_writes[key] += hour
+        if not any(group):
+            del self.usage_by_model[key], self.hour_writes[key]
+        # Incremental fragments belong to one request, even across midnight.
+        _add_daily_usage(self, started, *key, prompt, cached, write, out, hour, requests)
 
     def _seg_start(self, ts: float | None) -> float:
         t = ts or time.time()
@@ -2042,95 +2457,8 @@ class ClaudeSession:
         self.events.append((ts or time.time(), glyph, text))
 
     # -- derived -----------------------------------------------------------
-    def window_tps(self, window: float = 60.0) -> float | None:
-        if self.samples and time.time() - self.samples[-1][0] > 150:
-            return None
-        if len(self.samples) < 3:
-            return None
-        now = self.samples[-1][0]
-        base = None
-        for t, c in self.samples:
-            if now - t <= window:
-                base = (t, c)
-                break
-        if not base:
-            base = (self.samples[0][0], self.samples[0][1])
-        dt = max(0.001, self.samples[-1][0] - base[0])
-        d_out = self.samples[-1][1] - base[1]
-        if dt < 8.0 or d_out <= 0:
-            return None
-        return d_out / dt
-
-    def scan_chunk(self, budget: int = 2_000_000) -> bool:
-        """Walk the historical part of the transcript for per-bucket tokens and tool usage."""
-        if self.scan_pos >= self.scan_end:
-            return False
-        end = min(self.scan_end, self.scan_pos + budget)
-        try:
-            with open(self.path, "rb") as fh:
-                fh.seek(self.scan_pos)
-                chunk = fh.read(end - self.scan_pos)
-        except OSError:
-            self.scan_pos = self.scan_end
-            return False
-        cut = chunk.rfind(b"\n")
-        if cut < 0:
-            self.scan_pos += len(chunk)
-            return self.scan_pos < self.scan_end
-        for raw in chunk[: cut + 1].splitlines():
-            if b'"assistant"' not in raw or b'"usage"' not in raw:
-                continue
-            try:
-                rec = json.loads(raw)
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                continue
-            if rec.get("type") != "assistant":
-                continue
-            msg = rec.get("message") or {}
-            mid = msg.get("id") or ""
-            if mid and mid in self.scan_ids:
-                continue
-            usage = msg.get("usage") or {}
-            if not usage:
-                continue
-            if mid:
-                if len(self.scan_ids) > 50000:
-                    self.scan_ids.clear()
-                self.scan_ids.add(mid)
-            ts = rec_ts(rec) or 0.0
-            out = usage.get("output_tokens") or 0
-            if ts:
-                bucket_add(
-                    self.scan_buckets,
-                    int(ts // 300 * 300),
-                    out=out,
-                    cached=usage.get("cache_read_input_tokens") or 0,
-                    uncached=usage.get("input_tokens") or 0,
-                    write=usage.get("cache_creation_input_tokens") or 0,
-                )
-            for block in msg.get("content") or []:
-                if isinstance(block, dict) and block.get("type") == "tool_use":
-                    self.scan_tools[str(block.get("name") or "tool")[:24]] += 1
-        self.scan_pos += cut + 1
-        return self.scan_pos < self.scan_end
-
-    def add_bucket(
-        self, ts: float, out: int = 0, cached: int = 0, uncached: int = 0, write: int = 0
-    ) -> None:
-        if not (out or cached or uncached or write):
-            return
-        slot = int(ts // 300 * 300)
-        cell = self.buckets.get(slot)
-        if cell is None:
-            cell = [0, 0, 0, 0]
-            self.buckets[slot] = cell
-        cell[0] += out
-        cell[1] += cached
-        cell[2] += uncached
-        cell[3] += write
-        cutoff = ts - 7 * 86400
-        for key in [k for k in self.buckets if k < cutoff]:
-            del self.buckets[key]
+    def window_tps(self, window: float = 60.0, *, now=None) -> float | None:
+        return output_rate(self.samples, time.time() if now is None else now, window)
 
     def cache_pct(self) -> float | None:
         if self.prompt_tokens:
@@ -2171,15 +2499,100 @@ class ClaudeSession:
 # --------------------------------------------------------------------------- discovery
 
 
+# A rollout can move into compressed storage after it leaves the live window.
+# A resumed thread may have several segments in different dated directories.
+_ROLLOUT_ID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+_ARCHIVED_PARTS: dict[str, tuple[str, ...]] = {}
+
+
+def archived_rollouts() -> list[tuple[float, str, str]]:
+    """One work item per compressed thread, newest first. No decompression here."""
+    global _ARCHIVED_PARTS
+    groups = {}
+    for folder in ("sessions", "archived_sessions"):
+        pattern = os.path.join(CODEX_HOME, folder, "**", "rollout-*.jsonl.zst")
+        for path in glob.iglob(pattern, recursive=True):
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                continue
+            name = os.path.basename(path)
+            # A second UUID after "_" identifies the part, not the thread.
+            match = _ROLLOUT_ID.search(name)
+            sid = match.group().lower() if match else name[8:-10]
+            groups.setdefault(sid, []).append((mtime, path))
+    parts = {}
+    items = []
+    for sid, sources in groups.items():
+        mtime, path = max(sources)
+        if len(sources) > 1:
+            parts[path] = tuple(p for _, p in sorted(sources, key=lambda x: (os.path.basename(x[1]), x[0])))
+        items.append((mtime, path, sid))
+    _ARCHIVED_PARTS = parts
+    return sorted(items, reverse=True)
+
+
+_ARCHIVE_EVENTS = re.compile(
+    rb'"type"\s*:\s*"(?:session_meta|turn_context|token_usage_record|token_count|'
+    rb'thread_settings_applied|turn_aborted|function_call|custom_tool_call|local_shell_call)"'
+)
+
+
+def _read_archived_events(stream, session):
+    # Discard lengthy tool results, prompts and images in bounded chunks. Only
+    # decode accounting events, model/fork boundaries and tool-call counters.
+    while raw := stream.readline(65536):
+        keep = _ARCHIVE_EVENTS.search(raw, 0, 1024)
+        if not raw.endswith(b"\n"):
+            parts = [raw] if keep else []
+            while rest := stream.readline(65536):
+                if keep:
+                    parts.append(rest)
+                if rest.endswith(b"\n"):
+                    break
+            if keep:
+                raw = b"".join(parts)
+        if keep:
+            session._read_record(raw)
+
+
+def load_archived_rollout(path: str) -> Session:
+    """Stream compressed parts through the normal deduplication and price logic."""
+    path = os.fspath(path)
+    decoder = shutil.which("zstd")
+    if not decoder:
+        raise RuntimeError("Cannot load .jsonl.zst history: zstd executable not found")
+    session = Session(path, seed=0, read_initial=False)
+    for part in _ARCHIVED_PARTS.get(path, (path,)):
+        stat = os.stat(part)
+        # A new part starts with the thread header, even after a fork boundary.
+        session._copied_history = False
+        with subprocess.Popen([decoder, "-dqc", "--", part], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL) as proc:
+            _read_archived_events(proc.stdout, session)
+            if proc.wait():
+                raise OSError("Cannot decompress .jsonl.zst rollout (corrupt or incomplete)")
+        if not session.id:
+            raise ValueError("Cannot find session metadata in .jsonl.zst rollout")
+        session.tail.offset += stat.st_size
+        session.mtime = max(session.mtime, stat.st_mtime)
+    session.history_complete = True
+    return session
+
+
+def _jsonl_files(root, prefix=""):
+    # A recursive **/*.jsonl glob enumerates each directory twice. Walk once
+    # and keep the same hidden-file exclusions on network-mounted homes.
+    for directory, subdirs, files in os.walk(root, followlinks=True):
+        subdirs[:] = [name for name in subdirs if not name.startswith(".")]
+        for name in files:
+            if name.startswith(prefix) and name.endswith(".jsonl") and not name.startswith("."):
+                yield os.path.join(directory, name)
+
+
 def rollout_files() -> list[str]:
-    pats = [
-        os.path.join(CODEX_HOME, "sessions", "**", "rollout-*.jsonl"),
-        os.path.join(CODEX_HOME, "archived_sessions", "**", "rollout-*.jsonl"),
-    ]
-    out: list[str] = []
-    for pat in pats:
-        out.extend(glob.glob(pat, recursive=True))
-    return out
+    return [path for root in ("sessions", "archived_sessions")
+            for path in _jsonl_files(os.path.join(CODEX_HOME, root), "rollout-")]
 
 
 _LIST_CACHE: dict = {"at": 0.0, "codex": [], "claude": []}
@@ -2221,28 +2634,138 @@ def claude_ctx_window(root: str) -> int | None:
     return value
 
 
-def cached_lists(now: float):
-    """Globbing and stat-ing a few hundred files is expensive on NFS: refresh every 15s."""
-    if now - _LIST_CACHE["at"] > 15.0:
-        codex = []
-        for path in rollout_files():
+def family_ids(entries):
+    """Keep entire connected trees when any member is in the activity window."""
+    edges = {}
+    keep = set()
+    for sid, parent, active in entries:
+        if active:
+            keep.add(sid)
+        if parent and sid != parent:
+            edges.setdefault(sid, []).append(parent)
+            edges.setdefault(parent, []).append(sid)
+    queue = list(keep)
+    while queue:
+        for other in edges.get(queue.pop(), ()):
+            if other not in keep:
+                keep.add(other)
+                queue.append(other)
+    return keep
+
+
+def rollout_identity(path: str):
+    # Only read the first metadata record. A fork can contain more headers.
+    try:
+        with open(path, "rb") as fh:
+            rec = json.loads(fh.readline(2_000_000))
+        if rec["type"] == "session_meta":
+            p = rec["payload"]
+            src = p.get("source")
+            sub = src.get("subagent") if isinstance(src, dict) else None
+            spawn = sub.get("thread_spawn") if isinstance(sub, dict) else None
+            parent = p.get("parent_thread_id") or (spawn or {}).get("parent_thread_id")
+            return p.get("id") or p.get("session_id") or path, parent
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        pass
+    return path, None
+
+
+def _scan_catalog(previous):
+    """Build an isolated directory snapshot. The main loop owns the cache."""
+    identities = {path: previous.get(path) or rollout_identity(path) for path in rollout_files()}
+    return identities, claude_files()
+
+
+def cached_lists(now: float, monitor=None):
+    """Refresh live paths while a single background catalog walk handles older sessions."""
+    worker = getattr(monitor, "catalog_loader", None)
+    job = getattr(monitor, "catalog_job", None)
+    previous = _LIST_CACHE.get("identity", {})
+    forced = not _LIST_CACHE["at"]
+    due = forced or now - _LIST_CACHE["at"] >= 15
+    full = None
+    if job is not None:
+        if job.done():
+            monitor.catalog_job = None
             try:
-                codex.append((path, os.path.getmtime(path)))
-            except OSError:
-                continue
-        claude = []
-        for provider, path, parent in claude_files():
-            try:
-                claude.append((provider, path, parent, os.path.getmtime(path)))
-            except OSError:
-                continue
-        _LIST_CACHE["codex"] = codex
-        _LIST_CACHE["claude"] = claude
+                full = job.result()
+                monitor.catalog_ready = True
+            except Exception as exc:
+                monitor.scan_error = f"{type(exc).__name__}: {exc}"[:80]
+            # Start the interval at completion, even after a slow or failed walk.
+            _LIST_CACHE["at"] = now
+    elif due:
+        if worker is None:
+            full = _scan_catalog(previous)
+        else:
+            monitor.catalog_job = worker.submit(_scan_catalog, previous)
         _LIST_CACHE["at"] = now
+    if full is None and not forced and now - _LIST_CACHE.get("checked", 0) < 1:
+        return _LIST_CACHE["codex"], _LIST_CACHE["claude"]
+
+    paths = {row[1] for row in _LIST_CACHE.get("codex", ())}
+    claude_paths = [(p, path, parent) for _, path, _, parent, p in _LIST_CACHE.get("claude", ())]
+    if full is not None:
+        scanned, claude_paths = full
+        # Never replace a newer child or a completed header with a stale
+        # directory snapshot. Re-stat the union to remove any deleted files.
+        if worker is None:
+            paths.clear()
+        paths.update(scanned)
+        previous = {**scanned, **previous}
+    if worker is not None or full is None:
+        today = datetime.fromtimestamp(now).date()
+        for day in (today, today - timedelta(days=1)):
+            paths.update(glob.glob(os.path.join(CODEX_HOME, "sessions", day.strftime("%Y/%m/%d"),
+                                                "rollout-*.jsonl")))
+    codex, claude, identity = [], [], {}
+    for path in paths:
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            continue
+        info = previous.get(path)
+        if info is None and worker is not None and not monitor.catalog_ready and now - mtime > 180:
+            # Hundreds of yesterday's files may still be present. Their headers
+            # are already being read by the catalog worker, so use a provisional
+            # identity until it publishes the parent relationships.
+            match = _ROLLOUT_ID.search(os.path.basename(path))
+            if match:
+                codex.append((mtime, path, match.group().lower(), None))
+                continue
+        sid, parent = info or rollout_identity(path)
+        if sid != path:
+            identity[path] = sid, parent
+        codex.append((mtime, path, sid, parent))
+    for provider, path, parent in claude_paths:
+        try:
+            claude.append((os.path.getmtime(path), path, os.path.basename(path)[:-6], parent, provider))
+        except OSError:
+            continue
+    _LIST_CACHE.update(checked=now, codex=sorted(codex, reverse=True),
+                       claude=sorted(claude, reverse=True), identity=identity)
     return _LIST_CACHE["codex"], _LIST_CACHE["claude"]
 
 
 CLAUDE_ROOTS: list[tuple[str, str]] = []  # only reclaude is monitored
+OPCLAUDE_PROJECTS = os.path.expanduser("~/.opusclaude/claude-env/projects")
+
+
+def opclaude_archives(history):
+    """Rebuild historical OpClaude roots and their children, without tracking unrelated accounts."""
+    tracked = {key.partition(":")[2] for key in history.sessions if key.startswith("opclaude:")}
+    if not tracked:
+        return []
+    from pathlib import Path
+    files = []
+    for path in Path(OPCLAUDE_PROJECTS).glob("**/*.jsonl"):
+        parent = path.parents[1].name if path.parent.name == "subagents" else None
+        if path.stem in tracked or parent in tracked:
+            try:
+                files.append((path.stat().st_mtime, str(path), path.stem, parent))
+            except OSError:
+                continue
+    return sorted(files, reverse=True)
 
 
 def claude_roots() -> list[tuple[str, str]]:
@@ -2266,10 +2789,19 @@ def claude_files() -> list[tuple[str, str, str | None]]:
     """(provider, path, parent session id or None) for every Claude transcript."""
     out: list[tuple[str, str, str | None]] = []
     for provider, root in claude_roots():
-        for path in glob.glob(os.path.join(root, "projects", "**", "*.jsonl"), recursive=True):
+        for path in _jsonl_files(os.path.join(root, "projects")):
             parent = None
             if "/subagents/" in path.replace(os.sep, "/"):
                 parent = os.path.basename(os.path.dirname(os.path.dirname(path)))
+                try:
+                    with open(path[:-6] + ".meta.json", encoding="utf-8") as fh:
+                        parent_agent = json.load(fh).get("parentAgentId")
+                    if parent_agent:
+                        nested = "agent-" + parent_agent.removeprefix("agent-")
+                        if os.path.isfile(os.path.join(os.path.dirname(path), nested + ".jsonl")):
+                            parent = nested
+                except (OSError, ValueError, AttributeError):
+                    pass
             out.append((provider, path, parent))
     return out
 
@@ -2286,12 +2818,13 @@ def agent_procs() -> list[dict]:
     except (OSError, subprocess.SubprocessError):
         return []
     procs: list[dict] = []
+    own_pid = str(os.getpid())
     for line in ps.splitlines():
         parts = line.split(None, 4)
         if len(parts) < 5:
             continue
         pid_s, tty, etimes, pcpu, args = parts
-        if "codex-agents" in args:
+        if pid_s == own_pid or "codex-agents" in args:
             continue
         is_codex = "codex" in args
         is_claude = "claude" in args
@@ -2425,7 +2958,8 @@ UI_STATE_PATH = os.path.expanduser("~/.local/state/agent-monitor/ui.json")
 def load_ui_state() -> dict:
     try:
         with open(UI_STATE_PATH, "r", encoding="utf-8") as fh:
-            return json.load(fh) or {}
+            state = json.load(fh)
+            return state if isinstance(state, dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -2444,7 +2978,7 @@ def save_ui_state(**values) -> None:
 
 
 class HistoryStore:
-    """Long-term per-session stats: hourly output tokens and tool counts."""
+    """Per-session hourly tokens, tools and daily priceable usage."""
 
     def __init__(self, path: str = HISTORY_PATH):
         self.path = path
@@ -2458,8 +2992,19 @@ class HistoryStore:
         except (OSError, ValueError):
             self.sessions = {}
 
+    def record_session(self, sess) -> None:
+        if not sess.id or not sess.history_complete:
+            return
+        key = f"{sess.provider}:{sess.id}"
+        scanned = sess.tail.offset if hasattr(sess, "tail") else sess.steps
+        extra = {"daily_usage": _daily_snapshot(sess)}
+        if getattr(sess, "parent_estimate", None):
+            extra["parent_estimate"] = {**sess.parent_estimate, "parent": sess.parent}
+        self.record(key, sess.buckets, sess.tool_counts, scanned,
+                    (sess.totals or {}).get("output_tokens", 0), extra, complete=True)
+
     def record(self, key: str, buckets: dict, tools: Counter, scanned: int, out_total: int,
-               extra: dict | None = None) -> None:
+               extra: dict | None = None, *, complete: bool = False) -> None:
         hourly: dict[str, list[int]] = {}
         for slot, cell in buckets.items():
             if isinstance(cell, (int, float)):
@@ -2472,10 +3017,11 @@ class HistoryStore:
             for i in range(4):
                 agg[i] += int(cell[i])
         entry = self.sessions.get(key, {})
-        # Keep history that the current run could not see (old scans, older hours)
-        # and only raise, never lower, buckets that are recomputed from memory.
+        # Partial scans cannot replace older hours. A complete replay, however,
+        # must be able to lower erroneous counts persisted by earlier versions.
+        previous = {} if complete else entry
         merged_hourly: dict[str, list[int]] = {}
-        for hour, cell in (entry.get("hourly") or {}).items():
+        for hour, cell in (previous.get("hourly") or {}).items():
             if isinstance(cell, (int, float)):
                 cell = [int(cell), 0, 0, 0]
             merged_hourly[hour] = [int(v) for v in cell][:4]
@@ -2485,7 +3031,7 @@ class HistoryStore:
                 merged_hourly[hour] = cell
             else:
                 merged_hourly[hour] = [max(a, b) for a, b in zip(old, cell)]
-        merged_tools = {k: int(v) for k, v in (entry.get("tools") or {}).items()}
+        merged_tools = {k: int(v) for k, v in (previous.get("tools") or {}).items()}
         for name, count in tools.items():
             merged_tools[name] = max(merged_tools.get(name, 0), int(count))
         record = {
@@ -2494,6 +3040,8 @@ class HistoryStore:
             "scanned": scanned,
             "out": out_total,
         }
+        if "daily_usage" in previous:
+            record["daily_usage"] = previous["daily_usage"]
         if extra:
             record.update(extra)
         if record != entry:
@@ -2505,13 +3053,13 @@ class HistoryStore:
         if not self.dirty or (not force and now - self.at < 20):
             return
         self.at = now
-        self.dirty = False
         try:
             os.makedirs(os.path.dirname(self.path), exist_ok=True)
-            tmp = self.path + ".tmp"
+            tmp = self.path + f".{os.getpid()}.tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump({"version": 1, "sessions": self.sessions}, fh, separators=(",", ":"))
+                fh.write(json.dumps({"version": 1, "sessions": self.sessions}, separators=(",", ":")))
             os.replace(tmp, self.path)
+            self.dirty = False
         except OSError:
             pass
 
@@ -2542,103 +3090,226 @@ class HistoryStore:
         return out
 
 
+class ArchiveIndex:
+    """Replay inactive logs in small batches without putting them in the live tree."""
+
+    def __init__(self):
+        self.queue = deque()
+        self.job = None
+        self.lookup = None
+        self.total = self.remaining = 0
+        self.errors = []
+        self.refresh_at = 0
+
+    def prepare(self, now, sources, wanted, history):
+        # Filter on modification time only to avoid opening years of cold data.
+        # A session started long ago can still have usage inside the last 90 days.
+        cutoff = (datetime.fromtimestamp(now) - timedelta(days=89)).replace(
+            hour=0, minute=0, second=0, microsecond=0).timestamp()
+        seen = set()
+        todo = []
+        self.errors.clear()
+        zone = os.environ.get("TZ") or str(time.tzname)
+        for provider, files in sources:
+            for mtime, path, sid, parent, *rest in files:
+                key = f"{provider}:{sid}"
+                if key in seen:
+                    continue
+                seen.add(key)
+                if mtime < cutoff or path in wanted:
+                    continue
+                revision = [mtime, zone]
+                if history.sessions.get(key, {}).get("archive_revision") == revision:
+                    continue
+                todo.append((mtime, key, path, parent, revision))
+        self.queue = deque(sorted(todo, key=lambda item: -item[0]))
+        self.total = self.remaining = len(todo)
+        self.refresh_at = now + 600
+
+    @staticmethod
+    def replay(batch, load):
+        # Do not retain the transcript or share a mutable history with the UI.
+        staged = HistoryStore(os.devnull)
+        errors = []
+        for _, key, path, parent, revision in batch:
+            provider, _, sid = key.partition(":")
+            try:
+                if path.endswith(".zst"):
+                    sess = load_archived_rollout(path)
+                elif provider == "agy" and path.endswith("transcript_full.jsonl"):
+                    sess = load_agy_transcript(path)
+                else:
+                    sess = load(provider, path, parent, 0, {})
+                if provider == "agy" and not sess.history_complete:
+                    # An unused conversation can have an empty database. Do
+                    # not replace any earlier history or call that a bad scan.
+                    db = _agy_connect(path)
+                    try:
+                        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
+                            continue
+                    finally:
+                        db.close()
+                if not sess.history_complete or sess.id != sid:
+                    raise ValueError("incomplete transcript or mismatched session")
+                staged.record_session(sess)
+                staged.sessions[key]["archive_revision"] = revision
+            except Exception as exc:
+                errors.append((key, type(exc).__name__, str(exc)[:80]))
+        return staged.sessions, errors
+
+    @staticmethod
+    def _scan(history):
+        archives = [(mt, path, sid, None) for mt, path, sid in archived_rollouts()]
+        return discover_agy_transcripts(), archives, opclaude_archives(history)
+
+    def tick(self, monitor, now, sources, wanted):
+        if self.job is not None:
+            if not self.job.done():
+                return
+            records, errors = self.job.result()
+            self.job = None
+            self.errors.extend(errors)
+            self.remaining = len(self.queue)
+            if records:
+                monitor.history.sessions.update(records)
+                monitor.history.dirty = True
+        if self.lookup is not None:
+            if not self.lookup.done():
+                return
+            lookup, self.lookup = self.lookup, None
+            try:
+                agy, archives, opclaude = lookup.result()
+            except Exception as exc:
+                self.errors.append(("archives", type(exc).__name__, str(exc)[:80]))
+                self.refresh_at = now + 60
+                return
+            # A transcript fallback is offered only if SQLite is missing or
+            # uninitialised. Give it priority over the corresponding empty DB.
+            self.prepare(now, [("agy", agy), *sources, ("codex", archives), ("opclaude", opclaude)],
+                         wanted, monitor.history)
+        elif not self.queue and now >= self.refresh_at and monitor.catalog_ready:
+            # Recursive archive walks can take seconds on a network mount.
+            # Use the current live catalog when the result arrives.
+            history = copy(monitor.history)
+            history.sessions = monitor.history.sessions.copy()
+            self.lookup = monitor.loader.submit(self._scan, history)
+            return
+        if self.queue and not monitor.loading:
+            batch = [self.queue.popleft() for _ in range(min(64, len(self.queue)))]
+            self.job = monitor.loader.submit(self.replay, batch, monitor._load_session)
+
+
 class Monitor:
-    def __init__(self, window_min: float, max_new: int = 6):
+    def __init__(self, window_min: float, *, interactive: bool = False):
         self.window = window_min * 60
-        self.max_new = max_new
+        # Replay a file completely before publishing it. Loading in a worker
+        # keeps navigation responsive on large transcripts and network drives.
+        self.loader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="agent-reader") if interactive else None
+        # New agent files should not queue behind an archive replay. Keep
+        # Claude files on one worker because their deduplication state is shared.
+        self.live_loader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="live-reader") if interactive else None
+        self.catalog_loader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="catalog") if interactive else None
+        self.catalog_job = None
+        self.catalog_ready = not interactive
+        self.loading = {}
+        self.claude_owners = {}
         self.sessions: dict[str, Session] = {}
         self.by_id: dict[str, Session] = {}
         self.quota: dict[float, float] = {}
         self.usage_ts = 0.0
+        self.quota_scan_at = 0.0
         self.seed_rl: dict | None = None
         self.seed_rl_ts = 0.0
         self.processes = ProcessMap()
         self.pending = 0
         self.history = HistoryStore()
+        if interactive:
+            self.quota_history = QuotaHistory(os.path.join(os.path.dirname(self.history.path), "quotas.json"))
+        estimate_agy_branches(self.history)
+        self.archives = ArchiveIndex()
         self.history_at = 0.0
-        self.history_lock = threading.Lock()
-        self.scanning = True
         self.scan_error = ""
-        worker = threading.Thread(target=self._scan_loop, daemon=True, name="history-scan")
-        worker.start()
-        self.focus_path = ""
         self.probe = Probe(
             [resolve_bin("agy"), "usage", "--output-format", "json"], parse_agy_usage, 180.0
         )
         self.probe.timeout = 60.0
         self.rec_probe = Probe([os.path.expanduser("~/.local/bin/reclaude"), "org"], parse_reclaude, 60.0)
-        self.processes.refresh()
+        if not interactive:
+            self.processes.refresh()
+
+    def _load_session(self, provider, path, parent, seed, summary):
+        if provider == "codex":
+            session = Session(path, seed)
+        elif provider == "agy":
+            session = AgySession(path, summary)
+        else:
+            root = path.split(os.sep + "projects" + os.sep)[0]
+            session = ClaudeSession(path, provider, parent, seed, claude_ctx_window(root),
+                                    owners=self.claude_owners)
+        session.poll()
+        return session
 
     def discover(self, now: float) -> None:
-        created = 0
-        pending = 0
-        load_window = max(self.window, 6 * 3600)
-        codex_list, claude_list = cached_lists(now)
-        for path, mtime in codex_list:
-            if now - mtime > load_window:
-                continue
-            if path not in self.sessions:
-                pending += 1
-                if created >= self.max_new:
-                    continue
-                seed = SEED_BYTES if now - mtime < OLD_AFTER else SEED_OLD_BYTES
-                session = Session(path, seed)
-                self._resume_scan(session)
-                self.sessions[path] = session
-                created += 1
-        for provider, path, parent, mtime in claude_list:
-            if now - mtime > load_window:
-                continue
-            if path not in self.sessions:
-                pending += 1
-                if created >= self.max_new * 2:
-                    continue
-                seed = SEED_BYTES if now - mtime < OLD_AFTER else SEED_OLD_BYTES
-                root = path.split(os.sep + "projects" + os.sep)[0]
-                session = ClaudeSession(path, provider, parent, seed, claude_ctx_window(root))
-                self._resume_scan(session)
-                self.sessions[path] = session
-                created += 1
-        agy_sum = agy_summaries()
-        agy_active = agy_active_ids()
-        try:
-            agy_paths = glob.glob(os.path.join(AGY_CONVERSATIONS, "*.db"))
-        except OSError:
-            agy_paths = []
-        for path in agy_paths:
-            if path in self.sessions:
-                session = self.sessions[path]
-            else:
+        # Only the poller publishes sessions and records history. An unfinished
+        # initial replay cannot leak into a display snapshot.
+        for path, job in list(self.loading.items()):
+            if job.done():
+                del self.loading[path]
                 try:
-                    mtime = os.path.getmtime(path)
-                except OSError:
-                    continue
-                if now - mtime > load_window:
-                    continue
-                pending += 1
-                if created >= self.max_new * 2:
-                    continue
-                conv_id = os.path.basename(path).rsplit(".", 1)[0]
-                session = AgySession(path, agy_sum.get(conv_id, {}))
-                self._resume_scan(session)
-                session.running = conv_id in agy_active
-                self.sessions[path] = session
-                created += 1
-            conv_id = os.path.basename(path).rsplit(".", 1)[0]
+                    self.sessions[path] = job.result()
+                except Exception as exc:
+                    self.scan_error = f"{type(exc).__name__}: {exc}"[:80]
+        candidates = []
+        load_window = max(self.window, 6 * 3600)
+        codex_list, claude_list = cached_lists(now, self)
+        agy_sum = agy_summaries()
+        agy_list = []
+        for path in glob.glob(os.path.join(AGY_CONVERSATIONS, "*.db")):
             try:
-                fresh = now - os.path.getmtime(path) < 45
+                mtime = agy_db_stamp(path)
             except OSError:
-                fresh = False
-            session.running = conv_id in agy_active or fresh
-
-        self.pending = pending
-        for key in [k for k in self.sessions if not os.path.exists(k)]:
-            del self.sessions[key]
-
-        if len(self.sessions) > 600:
-            order = sorted(self.sessions.items(), key=lambda kv: kv[1].last_event or kv[1].mtime or 0)
-            for key, _ in order[: len(self.sessions) - 600]:
-                self.sessions.pop(key, None)
+                continue
+            sid = os.path.basename(path)[:-3]
+            agy_list.append((mtime, path, sid, agy_sum.get(sid, {}).get("parent")))
+        agy_list.sort(reverse=True)
+        wanted = set()
+        sources = (("codex", codex_list), ("reclaude", claude_list), ("agy", agy_list))
+        for provider, files in sources:
+            ids = family_ids((sid, parent, now - mtime <= load_window or
+                              (provider == "agy" and now - agy_sum.get(sid, {}).get("mtime", 0) <= load_window))
+                             for mtime, _, sid, parent, *_ in files)
+            loaded = set()
+            for mtime, path, sid, parent, *extra in files:
+                if sid not in ids or sid in loaded:
+                    continue
+                loaded.add(sid)
+                wanted.add(path)
+                if path not in self.sessions and path not in self.loading:
+                    seed = SEED_BYTES if now - mtime < OLD_AFTER else SEED_OLD_BYTES
+                    params = (extra[0] if extra else provider, path, parent, seed, agy_sum.get(sid, {}))
+                    candidates.append((mtime, params))
+                if path in self.sessions:
+                    session = self.sessions[path]
+                    if provider == "agy":
+                        session.refresh_activity(now, agy_sum.get(sid))
+                    if mtime != session.mtime:
+                        session.next_poll = 0
+        for mtime, params in sorted(candidates, key=lambda x: -x[0]):
+            provider, path, _, _, _ = params
+            if self.loader:
+                worker = self.live_loader if provider in ("agy", "codex") and now - mtime < 180 else self.loader
+                self.loading[path] = worker.submit(self._load_session, *params)
+            else:
+                self.sessions[path] = self._load_session(*params)
+                if provider == "agy":
+                    self.sessions[path].refresh_activity(now)
+        self.pending = len(self.loading)
+        if self.loader:
+            self.archives.tick(self, now, sources, wanted)
+        # Do not evict part of a visible tree or reload the same 601st file on every tick.
+        for path, session in list(self.sessions.items()):
+            if path not in wanted and (session.provider == "agy" or not session.running or not os.path.exists(path)):
+                del self.sessions[path]
 
     def set_window(self, minutes: float) -> None:
         self.window = max(60.0, minutes * 60.0)
@@ -2659,7 +3330,10 @@ class Monitor:
             if now >= getattr(sess, "next_poll", 0):
                 try:
                     sess.poll()
-                except Exception:  # noqa: BLE001 - one bad transcript must not kill the panel
+                    if sess.provider == "agy":
+                        sess.refresh_activity(now)
+                except Exception as exc:  # A bad transcript must not kill the panel.
+                    self.scan_error = f"{type(exc).__name__}: {exc}"[:80]
                     sess.next_poll = now + 30.0
                     continue
                 active = sess.running or (sess.last_event and now - sess.last_event < 120)
@@ -2671,33 +3345,27 @@ class Monitor:
                     parent = self.by_id.get(s.parent)
                     if parent is not None:
                         s.cwd = parent.cwd
-                if s.kind == "subagent" and not s.finished:
+                if s.provider == "reclaude" and s.kind == "subagent" and not s.finished:
                     meta_path = s.path[: -len(".jsonl")] + ".meta.json"
                     try:
                         with open(meta_path, "r", encoding="utf-8") as fh:
                             s.finished = bool(json.load(fh).get("finished"))
+                            if s.finished:
+                                s.running = False
                     except (OSError, ValueError):
                         pass
-        if self.seed_rl is None:
+        if self.seed_rl is None and now >= self.quota_scan_at:
             self._scan_quota()
-        self.probe.tick(now)
-        self.rec_probe.tick(now)
-
-
+            self.quota_scan_at = now + (60 if getattr(self, "catalog_ready", True) else 5)
+        if self.loader:
+            # Time spent waiting for remote files is not probe runtime.
+            for provider, probe in (("agy", self.probe), ("reclaude", self.rec_probe)):
+                if probe.tick(time.time()):
+                    self.quota_history.observe(provider, probe.value, probe.checked)
+            if now - self.history_at >= 5:
+                self.history_at = now
+                self._record_history()
         self._refresh_ctx_windows()
-        todo = [
-            s
-            for s in self.sessions.values()
-            if getattr(s, "provider", "codex") != "codex" and not getattr(s, "backfill_done", True)
-        ]
-        if todo:
-            todo.sort(key=lambda s: (s.path != self.focus_path, -(s.last_event or 0)))
-            budget = 2_500_000 if todo[0].path == self.focus_path else 1_200_000
-            for s in todo[:2 if todo[0].path != self.focus_path else 1]:
-                s.backfill(budget)
-
-# page keys
-
         self.processes.assign(self.sessions.values())
         for s in self.sessions.values():
             rate = getattr(s, "rate", None)
@@ -2711,16 +3379,8 @@ class Monitor:
 
     def burn(self, now: float) -> tuple[float, float, float] | None:
         """(percent per hour, latest percent, latest ts) from the tightest usable window."""
-        for span in (2700.0, 5400.0, 7200.0, 14400.0):
-            pts = sorted((t, v) for t, v in self.quota.items() if now - t < span)
-            if len(pts) < 2:
-                continue
-            (t0, p0), (t1, p1) = pts[0], pts[-1]
-            hours = (t1 - t0) / 3600.0
-            if hours < 0.15:
-                continue
-            return (p1 - p0) / hours, p1, t1
-        return None
+        return _quota_burn(sorted((t, v) for t, v in self.quota.items()
+                                  if now - t <= QUOTA_SPANS[-1]), now)
 
     def pane_for(self, s: Session | None) -> str | None:
         """tmux pane of this agent, walking up to the parent that owns the process."""
@@ -2733,8 +3393,8 @@ class Monitor:
             s = self.by_id.get(s.parent) if s.parent else None
         return None
 
-    def roots_and_rows(self, now: float) -> list[tuple[int, Session, str]]:
-        """(depth, session, tree-prefix) in display order."""
+    def roots_and_rows(self, now: float, *, live_order=None) -> list[tuple[int, Session, str]]:
+        """Return tree rows, optionally retaining the order of ongoing live branches."""
         by_parent: dict[str | None, list[Session]] = {}
         def fresh(s: Session) -> bool:
             if s.running:
@@ -2742,39 +3402,49 @@ class Monitor:
             activity = s.last_event or s.mtime
             return (now - activity) <= self.window
 
+        # Reviewers are internal safety checks. Keep them in the ledger but
+        # exclude them before computing tree membership, counts and throughput.
+        agents = [s for s in self.sessions.values() if not is_auto_review(s)]
         live = [
             s
-            for s in self.sessions.values()
+            for s in agents
             if fresh(s)
             and not (getattr(s, "provider", "codex") != "codex" and s.steps == 0 and now - s.mtime > 600)
         ]
-        # keep parents of visible children so the tree stays intact
-        visible_ids = {s.id for s in live if s.id}
-        changed = True
-        known = {s.id: s for s in self.sessions.values() if s.id}
-        while changed:
-            changed = False
-            for s in list(live):
-                if s.parent and s.parent in known and s.parent not in visible_ids:
-                    parent = known[s.parent]
-                    live.append(parent)
-                    visible_ids.add(s.parent)
-                    changed = True
+        active = {s.path for s in live}
+        keep = family_ids((s.id or s.path, s.parent, s.path in active) for s in agents)
+        live = [s for s in agents if (s.id or s.path) in keep]
         ids = {s.id for s in live if s.id}
         for s in live:
             parent = s.parent if s.parent in ids and s.parent != s.id else None
             by_parent.setdefault(parent, []).append(s)
 
+        # Order sibling branches by their most active member, even when a
+        # grandchild is the only one still working. Seed the cache before the
+        # descent so malformed parent cycles cannot recurse forever.
+        priority = {}
+
         def key(s: Session):
-            return (0 if s.running else 1, -(s.last_event or s.mtime or 0))
+            sid = row_id(s)
+            if sid not in priority:
+                priority[sid] = _activity_order(s)
+                if s.id:
+                    for child in by_parent.get(s.id, ()):
+                        priority[sid] = min(priority[sid], key(child))
+                # A new message changes the metrics, not the position of a
+                # continuously running branch. New live branches still rank
+                # by recent activity, including a newly active grandchild.
+                if live_order is not None and not priority[sid][0] and sid in live_order:
+                    priority[sid] = live_order[sid]
+            return priority[sid]
 
         rows: list[tuple[int, Session, str]] = []
         seen: set[str] = set()
 
         def walk(s: Session, flags: list[bool]) -> None:
-            if s.id in seen:
+            if (s.id or s.path) in seen:
                 return
-            seen.add(s.id)
+            seen.add(s.id or s.path)
             depth = len(flags)
             if depth == 0:
                 prefix = ""
@@ -2782,7 +3452,7 @@ class Monitor:
                 prefix = "".join("   " if f else G.ve for f in flags[:-1])
                 prefix += G.le if flags[-1] else G.te
             rows.append((depth, s, prefix))
-            kids = sorted(by_parent.get(s.id, []), key=key)
+            kids = sorted(by_parent.get(s.id, []), key=key) if s.id else []
             for i, child in enumerate(kids):
                 walk(child, flags + [i == len(kids) - 1])
 
@@ -2790,124 +3460,17 @@ class Monitor:
             walk(root, [])
         # orphans (parent outside window)
         for s in sorted(live, key=key):
-            if s.id not in seen:
-                rows.append((0, s, ""))
-        order = {p: i for i, p in enumerate(PROVIDER_ORDER)}
-        rows.sort(key=lambda r: order.get(getattr(r[1], "provider", "codex"), len(order)))
-        return rows
+            if (s.id or s.path) not in seen:
+                walk(s, [])
+        if live_order is not None:
+            live_order.clear()
+            live_order.update((sid, rank) for sid, rank in priority.items() if not rank[0])
+        return limit_roots(rows, None, live_order)
 
-    def _record_history(self) -> None:
-        with self.history_lock:
-            cutoff = time.time() - 2 * 86400
-            for sess in list(self.sessions.values()):
-                key = "%s:%s" % (getattr(sess, "provider", "codex"), sess.id or sess.path)
-                merged: dict[int, list[int]] = {}
-                for source in (getattr(sess, "scan_buckets", {}), getattr(sess, "buckets", {})):
-                    for slot, cell in source.items():
-                        if isinstance(cell, (int, float)):
-                            cell = [int(cell), 0, 0, 0]
-                        agg = merged.setdefault(slot, [0, 0, 0, 0])
-                        for i in range(4):
-                            agg[i] += int(cell[i])
-                tools = Counter(getattr(sess, "scan_tools", Counter()))
-                tools.update(getattr(sess, "tool_counts", {}))
-                # Everything needed to resume without re-counting or losing data:
-                # scan position, cumulative counters, recent 5-minute buckets,
-                # tail boundaries and the per-message watermark.
-                recent = {str(slot): [int(v) for v in cell] for slot, cell in merged.items() if slot >= cutoff}
-                counters: dict[str, int] = {}
-                for name in (
-                    "out_cum", "last_in", "last_cached", "last_write",
-                    "scan_last_out", "scan_last_in", "scan_last_cached", "scan_last_write",
-                ):
-                    if hasattr(sess, name):
-                        counters[name] = int(getattr(sess, name) or 0)
-                bounds: dict[str, int] = {}
-                tail = getattr(sess, "tail", None)
-                if tail is not None:
-                    start = getattr(sess, "tail_start", None)
-                    if start is None:
-                        start = getattr(sess, "scan_end", 0)
-                    bounds = {"tail_start": int(start or 0), "end": int(getattr(tail, "offset", 0) or 0)}
-                extra = {
-                    "buckets": recent,
-                    "counters": counters,
-                    "bounds": bounds,
-                    "watermark": float(getattr(sess, "bucket_floor", 0.0) or 0.0),
-                }
-                self.history.record(key, merged, tools, getattr(sess, "scan_pos", 0),
-                                    (sess.totals or {}).get("output_tokens", 0), extra)
-            self.history.save()
-
-    def _scan_loop(self) -> None:
-        """Scan historical bytes off the UI thread (transcripts may live on a slow filesystem)."""
-        while True:
-            try:
-                pending = [
-                    sess
-                    for sess in list(self.sessions.values())
-                    if getattr(sess, "scan_pos", 1) < getattr(sess, "scan_end", 0)
-                ]
-                if pending:
-                    pending.sort(key=lambda sess: -(sess.last_event or 0))
-                    pending[0].scan_chunk(1_500_000)
-                if time.time() - self.history_at > 5:
-                    self.history_at = time.time()
-                    self._record_history()
-                    self.scan_error = ""
-            except Exception as exc:  # noqa: BLE001 - the worker must survive everything
-                self.scan_error = f"{type(exc).__name__}: {exc}"[:80]
-            time.sleep(0.5)
-
-    def _resume_scan(self, session) -> None:
-        """Restore persisted history state so a restart neither re-counts nor loses data."""
-        key = "%s:%s" % (getattr(session, "provider", "codex"), session.id or session.path)
-        with self.history_lock:
-            entry = dict(self.history.sessions.get(key) or {})
-        if not entry:
-            return
-        # Recent 5-minute buckets: keeps the 6h charts and lets _record_history
-        # rebuild the current hours without dropping older history.
-        for slot, cell in (entry.get("buckets") or {}).items():
-            try:
-                slot_i = int(slot)
-                vals = [int(v) for v in cell]
-            except (TypeError, ValueError):
-                continue
-            if len(vals) != 4:
-                continue
-            existing = session.buckets.get(slot_i)
-            if existing is None:
-                session.buckets[slot_i] = vals
-            else:
-                for i in range(4):
-                    existing[i] = max(existing[i], vals[i])
-        # Cumulative counters let the tail replay continue from the right baseline.
-        for name, value in (entry.get("counters") or {}).items():
-            if hasattr(session, name) and isinstance(value, (int, float)):
-                setattr(session, name, int(value))
-        # Per-message / per-step providers dedupe the replayed tail by timestamp.
-        watermark = entry.get("watermark")
-        if watermark:
-            session.bucket_floor = max(float(watermark), float(getattr(session, "bucket_floor", 0.0) or 0.0))
-        bounds = entry.get("bounds") or {}
-        tail = getattr(session, "tail", None)
-        if tail is not None:
-            end = bounds.get("end")
-            if end:
-                try:
-                    size = os.path.getsize(session.path)
-                except OSError:
-                    size = int(end)
-                tail.offset = min(int(tail.offset), int(end), size)
-                tail.last_size = size
-            tail_start = bounds.get("tail_start")
-            if tail_start:
-                session.tail_start = int(tail_start)
-                session.scan_end = min(int(tail_start), int(getattr(session, "scan_end", tail_start) or tail_start))
-        done = int(entry.get("scanned") or 0)
-        if done > 0 and hasattr(session, "scan_pos"):
-            session.scan_pos = min(done, getattr(session, "scan_end", 0))
+    def _record_history(self, force=False) -> None:
+        for sess in self.sessions.values():
+            self.history.record_session(sess)
+        self.history.save(force=force)
 
     def _refresh_ctx_windows(self) -> None:
         """Claude Code only caches its compaction window per model; infer a stable one per provider."""
@@ -2932,11 +3495,7 @@ class Monitor:
 
     def _scan_quota(self) -> None:
         """Seed the last known codex rate-limit snapshot from the newest journals."""
-        try:
-            files = sorted(rollout_files(), key=os.path.getmtime, reverse=True)[:10]
-        except OSError:
-            return
-        for path in files:
+        for _, path, *_ in _LIST_CACHE["codex"][:10]:
             try:
                 size = os.path.getsize(path)
                 with open(path, "rb") as fh:
@@ -2996,6 +3555,101 @@ class Monitor:
                 raw[key] = part
                 self.usage_reset_from = max(self.usage_reset_from, float(resets))
         return raw
+
+
+def _session_view(session):
+    """Detach presentation data without copying the parser's transcript indexes."""
+    view = copy(session)
+    # The parser mutates cumulative counts, queues and individual token cells
+    # in place. Event tuples and strings inside those queues are immutable.
+    for key in ("samples", "events", "replies", "errors", "timeline", "tool_counts", "scan_tools",
+                "totals", "turn_usage", "hour_writes", "_model_names", "_pending_steps"):
+        value = getattr(session, key, None)
+        if value is not None:
+            setattr(view, key, value.copy())
+    for key in ("buckets", "scan_buckets", "daily_usage", "usage_by_model"):
+        values = getattr(session, key, None)
+        if values is not None:
+            setattr(view, key, {k: v.copy() if isinstance(v, list) else v for k, v in values.items()})
+    return view
+
+
+def display_snapshot(m):
+    """Publish one coherent read-only generation for navigation and charts."""
+    view = copy(m)
+    view.sessions = {path: _session_view(s) for path, s in m.sessions.items()}
+    view.by_id = {s.id: s for s in view.sessions.values() if s.id}
+    view.quota = m.quota.copy()
+    view.history = copy(m.history)
+    # HistoryStore replaces entire records. A shallow map copy keeps the last
+    # version accessible while the worker updates or saves the next one.
+    view.history.sessions = m.history.sessions.copy()
+    view.archives = copy(m.archives)
+    view.archives.errors = m.archives.errors.copy()
+    view.processes = copy(m.processes)
+    view.probe, view.rec_probe = copy(m.probe), copy(m.rec_probe)
+    view._frame_cache = {}
+    return view
+
+
+class MonitorFeed:
+    """A single writer owns the files. Curses never waits for an unfinished poll."""
+
+    def __init__(self, monitor, interval):
+        self.monitor = monitor
+        self.interval = max(0.2, interval)
+        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="monitor-poll")
+        self.current = display_snapshot(monitor)
+        self.job = None
+        self.due = 0.0
+        self.force = self.refresh_processes = False
+
+    def request(self, *, force=False, processes=False):
+        self.force |= force
+        self.refresh_processes |= processes
+        self.due = 0.0
+
+    def _collect(self, force, processes):
+        m = self.monitor
+        if force:
+            _LIST_CACHE["at"] = 0
+            for s in m.sessions.values():
+                s.next_poll = 0
+            m.quota_scan_at = 0.0
+            m.probe.force()
+            m.rec_probe.force()
+        if processes or time.time() - m.processes.at >= 20:
+            m.processes.refresh()
+        m.poll(time.time())
+        return display_snapshot(m)
+
+    def tick(self):
+        if self.job is not None:
+            if not self.job.done():
+                return self.current
+            job, self.job = self.job, None
+            try:
+                self.current = job.result()
+            except Exception as exc:
+                # Retain the last complete frame on transient source failures.
+                self.current.scan_error = f"{type(exc).__name__}: {exc}"[:80]
+                self.due = time.monotonic() + self.interval
+        now = time.monotonic()
+        if now >= self.due:
+            self.job = self.worker.submit(self._collect, self.force, self.refresh_processes)
+            self.force = self.refresh_processes = False
+            # Publish completed initial replays promptly, without busy-waiting.
+            loading = self.current.pending or not self.current.catalog_ready
+            delay = min(0.5, self.interval) if loading else self.interval
+            self.due = now + delay
+        return self.current
+
+    def close(self):
+        self.worker.shutdown(wait=True)
+        m = self.monitor
+        for pool in (m.live_loader, m.loader, m.catalog_loader):
+            pool.shutdown(wait=False, cancel_futures=True)
+        m._record_history(force=True)
 
 
 # --------------------------------------------------------------------------- theme
@@ -3071,6 +3725,7 @@ class Glyphs:
 
 
 G = Glyphs(True)
+UI_LANG = "en"
 
 ICON_NAME = {
     ">": "run",
@@ -3166,6 +3821,30 @@ def init_attrs() -> dict[str, int]:
             "edge_purple": edge_purple,
         }
     )
+    # Keep dashboard colors distinct on tmux-256color. The numbers and labels
+    # remain usable on 8-color terminals without relying on the palette.
+    attrs.update(ice=accent | curses.A_BOLD, mint=ok | curses.A_BOLD,
+                 iris=sub | curses.A_BOLD, gold=warn | curses.A_BOLD,
+                 muted=dim, grid=dim, cursor=sel | curses.A_BOLD,
+                 tile_label=num, tile_hint=dim)
+    for i, style in enumerate(("dim", "dim", "sub", "accent", "accent", "ok")):
+        attrs[f"heat{i}"] = attrs[style]
+    for name in ("ice", "mint", "iris", "gold"):
+        attrs["tile_" + name] = attrs[name]
+    if rich and curses.COLOR_PAIRS >= 36:
+        palette = {"ice": (81, -1), "mint": (121, -1), "iris": (147, -1), "gold": (222, -1),
+                   "muted": (247, -1), "grid": (239, -1), "cursor": (17, 117),
+                   "tile_label": (254, 235), "tile_hint": (248, 235),
+                   "tile_ice": (81, 235), "tile_mint": (121, 235),
+                   "tile_iris": (147, 235), "tile_gold": (222, 235)}
+        palette.update({f"heat{i}": (color, -1) for i, color in enumerate((240, 61, 69, 75, 80, 122))})
+        for idx, (name, pair) in enumerate(palette.items(), 15):
+            attrs[name] = make(idx, *pair)
+            if name in ("ice", "mint", "iris", "gold", "cursor", "tile_ice", "tile_mint", "tile_iris", "tile_gold"):
+                attrs[name] |= curses.A_BOLD
+    attrs["sel"] = attrs["cursor"]
+    for provider, (_, name) in PROVIDER_TAG.items():
+        attrs[name] = attrs[_SPEND_COLORS[provider]]
     return attrs
 
 
@@ -3202,7 +3881,7 @@ class Line:
                 break
             buf = []
             for ch in text:
-                w = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+                w = char_width(ch)
                 if used + w > target:
                     break
                 buf.append(ch)
@@ -3239,30 +3918,30 @@ def meter(pct: float, width: int = 10) -> tuple[str, str]:
     return text, style
 
 
-def sparkline(s: Session, width: int = 12, window: float = 300.0) -> str:
-    """Continuous throughput history: token deltas distributed across their time span."""
-    samples = list(s.samples)
-    if len(samples) < 2 or width <= 0:
+def sparkline(s: Session, width: int = 12, window: float = 300.0, *, now=None, series=None) -> str:
+    """Sum output deltas on a common timeline, leaving unsampled time empty."""
+    if width <= 0 or window <= 0:
         return ""
-    end = s.samples[-1][0] if s.samples else time.time()
+    end = time.time() if now is None else now
     start = end - window
     step = window / width
     buckets = [0.0] * width
-    for (t1, c1), (t2, c2) in zip(samples, samples[1:]):
-        delta = c2 - c1
-        if delta <= 0 or t2 <= t1:
+    for samples in ((s.samples,) if series is None else series):
+        if len(samples) < 2 or samples[-1][0] <= start:
             continue
-        a, b = max(t1, start), min(t2, end)
-        if b <= a:
-            continue
-        span = t2 - t1
-        first = max(0, int((a - start) / step))
-        last = min(width - 1, int((b - start) / step))
-        for i in range(first, last + 1):
-            seg_a = max(a, start + i * step)
-            seg_b = min(b, start + (i + 1) * step)
-            if seg_b > seg_a:
-                buckets[i] += delta * (seg_b - seg_a) / span
+        # Each agent owns its own cumulative counter. Differences must be
+        # taken before combining siblings, including across counter resets.
+        for (t1, c1), (t2, c2) in zip(samples, islice(samples, 1, None)):
+            a, b = max(t1, start), min(t2, end)
+            if c2 <= c1 or b <= a:
+                continue
+            first = int((a - start) / step)
+            last = min(width, math.ceil((b - start) / step))
+            for i in range(first, last):
+                seg_a = max(a, start + i * step)
+                seg_b = min(b, start + (i + 1) * step)
+                if seg_b > seg_a:
+                    buckets[i] += (c2 - c1) * (seg_b - seg_a) / (t2 - t1)
     top = max(buckets)
     if top <= 0:
         return ""
@@ -3278,33 +3957,18 @@ def sparkline(s: Session, width: int = 12, window: float = 300.0) -> str:
 
 def state_cell(s: Session, now: float) -> tuple[str, str, str]:
     level, glyph, label = s.status(now)
-    name = ICON_NAME.get(glyph, "idle")
-    icon = G.icons.get(name, ".")
-    return level, icon, label
-
-
-# --------------------------------------------------------------------------- widgets
-
-
-def meter(pct: float, width: int = 10) -> tuple[str, str]:
-    pct = max(0.0, min(100.0, pct))
-    filled = int(round(pct / 100.0 * width))
-    text = G.block * filled + G.shade * (width - filled)
-    style = "bar_ok" if pct < 60 else ("bar_warn" if pct < 85 else "bar_bad")
-    return text, style
-
-
-def state_cell(s: Session, now: float) -> tuple[str, str, str]:
-    level, glyph, label = s.status(now)
-    name = ICON_NAME.get(glyph, "idle")
-    return level, G.icons.get(name, "."), label
+    if isinstance(level, int):
+        level = "ok" if s.running else "dim"
+    return level, G.icons.get(ICON_NAME.get(glyph, "idle"), "."), label
 
 
 SHORT_EFFORT = {"medium": "med", "xhigh": "xh", "auto-review": "auto"}
 
 WINDOW_STEPS = (5, 15, 30, 45, 120, 360, 720, 1440, 4320, 10080)
 WINDOW_PRESETS = (5, 15, 45, 120, 360, 720, 1440, 4320, 10080)
-ROW_STEPS = (10, 20, 30, 50, 80, 120, 200, 320, 10 ** 6)
+ALL_ROOTS = 10 ** 6
+ROW_STEPS = (*range(1, 11), 15, 20, 25, 30, 40, 50, 80, 120, 200, 320, ALL_ROOTS)
+CHILD_BATCH = 5
 RESUME_CMD = {
     "codex": "codex resume {id}",
     "agy": "agy --conversation {id}",
@@ -3325,8 +3989,15 @@ PROVIDER_LABEL = {
 }
 
 
+def display_model(s):
+    if s.model:
+        return s.model
+    estimate = getattr(s, "parent_estimate", None)
+    return "~" + estimate["model"] if estimate else "-"
+
+
 def model_badge(s: Session) -> str:
-    model = s.model or "-"
+    model = display_model(s)
     for prefix in ("gpt-", "openai/", "codex-"):
         if model.startswith(prefix):
             model = model[len(prefix):]
@@ -3335,59 +4006,129 @@ def model_badge(s: Session) -> str:
     return model
 
 
-# Official list prices in USD per 1M tokens:
-#   (uncached input, cached input, cache write, output[, 1-hour cache write]).
-# Sources: OpenAI API pricing (gpt-6.3-astra / gpt-6.2-astra, standard tier;
-# codex's 258,400 context window stays below the 272K long-context threshold),
-# Google AI Studio pricing (Gemini 4 Neon, Gemini Helium - implicit caching),
-# Anthropic pricing (Claude Opus 5.5, 1-hour cache writes are 2x input).
+# Per million tokens, standard API equivalent (USD). Update the reference
+# rates in tests/pricing_cases.py when refreshing the pricing snapshots.
+# (new input, cache read, cache write, output[, 1-hour write]).
 PRICES = {
-    "gpt-6-3-astra": (8.0, 0.40, 10.0, 40.0),
+    # Local accounting convention for ChatGPT safety checks, not an API tariff.
+    "codex-auto-review": (0.0, 0.0, 0.0, 0.0),
+    "gpt-6-astra": (10.0, 1.0, 12.5, 50.0),
+    "gpt-6-sol": (2.0, 0.20, 2.5, 10.0),
+    "gpt-6-luna": (0.10, 0.01, 0.125, 0.50),
+    "gpt-6-1-sol": (2.0, 0.10, 2.5, 10.0),
+    "gpt-6-1-terra": (1.0, 0.05, 1.25, 5.0),
+    "gpt-6-2-sol": (2.0, 0.10, 2.5, 10.0),
     "gpt-6-2-astra": (8.0, 0.40, 10.0, 40.0),
-    "gpt-astra-6-3": (8.0, 0.40, 10.0, 40.0),
+    "gpt-6-3-astra": (8.0, 0.40, 10.0, 40.0),
     "gemini-4-neon": (3.0, 0.15, 0.0, 15.0),
+    "gemini-4-hydrogen": (1.5, 0.075, 0.0, 7.5),
     "gemini-helium": (1.5, 0.075, 0.0, 7.5),
+    "claude-fable-5-2": (8.0, 0.20, 10.0, 40.0, 16.0),
+    # https://platform.claude.com/docs/en/models/haiku-5-5/overview
+    "claude-haiku-5-5": (0.10, 0.01, 0.125, 0.50, 0.20),
     "claude-opus-5-5": (4.0, 0.20, 5.0, 20.0, 8.0),
+    "claude-opus-5-6": (4.0, 0.20, 5.0, 20.0, 8.0),
+    "claude-sonnet-5-6": (2.0, 0.10, 2.5, 10.0, 4.0),
 }
 
 
+@lru_cache(maxsize=512)
 def price_key(model: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", (model or "").lower()).strip("-")
+    key = re.sub(r"[^a-z0-9]+", "-", (model or "").lower().removeprefix("openai/")).strip("-")
+    return {"gpt-astra-6-3": "gpt-6-3-astra", "gemini-4-helium": "gemini-helium",
+            "gpt-5-6": "gpt-5-6-sol"}.get(key, key)
+
+
+def is_auto_review(s):
+    if not s or s.provider != "codex":
+        return False
+    if s.kind == "guardian_review" or price_key(s.model) == "codex-auto-review":
+        return True
+    return bool(s.usage_by_model) and all(price_key(key[0]) == "codex-auto-review"
+                                         for key in s.usage_by_model)
+
+
+# UTC effective dates from codex-usage/pricing/openai-pricing.snapshot.json, latest first.
+# A local day can straddle a UTC price change, so select at request time.
+_JUL_09 = datetime(2026, 7, 9, tzinfo=timezone.utc).timestamp()
+_JUL_30 = datetime(2026, 7, 30, tzinfo=timezone.utc).timestamp()
+PRICE_VERSIONS = {
+    "gpt-5-6-sol": {_JUL_09: (5, 0.5, 6.25, 30)},
+    "gpt-5-6-terra": {_JUL_30: (2, 0.2, 2.5, 12), _JUL_09: (2.5, 0.25, 3.125, 15)},
+    "gpt-5-6-luna": {_JUL_30: (0.2, 0.02, 0.25, 1.2), _JUL_09: (1, 0.1, 1.25, 6)},
+}
+
+
+def _price_version(model, stamp):
+    if stamp is None:
+        return None
+    versions = PRICE_VERSIONS.get(price_key(model))
+    if versions:
+        return next((start for start in versions if stamp >= start), None)
+    return None
+
+
+def _rates(model, version):
+    key = price_key(model)
+    return PRICE_VERSIONS[key].get(version) if key in PRICE_VERSIONS else PRICES.get(key)
+
+
+def _cost_groups(s):
+    # Long context depends on one request, never on cumulative thread input.
+    groups = getattr(s, "usage_by_model", None)
+    if groups:
+        for (model, long_context, *version), counts in groups.items():
+            yield (model, long_context, counts, getattr(s, "hour_writes", {}).get((model, long_context), 0),
+                   version[0] if version else None)
+        return
+    tot = s.totals or {}
+    prompt = tot.get("input_tokens") or 0
+    cached = tot.get("cached_input_tokens") or 0
+    write = tot.get("cache_write_input_tokens") or 0
+    hour = 0
+    if s.provider == "reclaude":
+        prompt = s.prompt_tokens or prompt
+        cached = s.cached_tokens
+        write = s.cache_write_tokens
+        hour = getattr(s, "cache_write_1h_tokens", 0)
+    yield s.model, False, (prompt, cached, write, tot.get("output_tokens") or 0), hour, None
+
+
+def cost_incomplete(s) -> bool:
+    """Unpriced usage or a transcript still being read makes this a subtotal."""
+    if not getattr(s, "backfill_done", True):
+        return True
+    return any(any(counts) and _rates(model, version) is None
+               for model, _, counts, _, version in _cost_groups(s))
 
 
 def cost_parts(s) -> tuple[float, float, float, float, float] | None:
-    """(total, input, cache-read, cache-write, output) USD at official list prices."""
-    price = PRICES.get(price_key(getattr(s, "model", "") or ""))
-    if price is None:
-        return None
-    tot = s.totals or {}
-    provider = getattr(s, "provider", "codex")
-    out = int(tot.get("output_tokens") or 0)
-    w1h = 0
-    if provider == "reclaude":
-        prompt = int(getattr(s, "prompt_tokens", 0) or tot.get("input_tokens") or 0)
-        cached = int(getattr(s, "cached_tokens", 0) or 0)
-        write = int(getattr(s, "cache_write_tokens", 0) or 0)
-        uncached = max(0, prompt - cached - write)
-        w1h = min(write, int(getattr(s, "cache_write_1h_tokens", 0) or 0))
-    elif provider == "agy":
-        raw_in = int(tot.get("input_tokens") or 0)
-        cached = int(tot.get("cached_input_tokens") or 0)
-        uncached = max(0, raw_in - cached)
-        write = 0
-    else:
-        raw_in = int(tot.get("input_tokens") or 0)
-        cached = int(tot.get("cached_input_tokens") or 0)
-        write = int(tot.get("cache_write_input_tokens") or 0)
-        uncached = max(0, raw_in - cached - write)
-    w5m = max(0, write - w1h)
-    p_in, p_cached, p_write, p_out = price[:4]
-    p_write_1h = price[4] if len(price) > 4 else p_write
-    in_cost = uncached * p_in / 1e6
-    cached_cost = cached * p_cached / 1e6
-    write_cost = (w5m * p_write + w1h * p_write_1h) / 1e6
-    out_cost = out * p_out / 1e6
-    return in_cost + cached_cost + write_cost + out_cost, in_cost, cached_cost, write_cost, out_cost
+    """Total and component estimates. Reasoning is already included in output."""
+    return _priced_parts(_cost_groups(s))
+
+
+def _priced_parts(groups):
+    parts = [0.0] * 4
+    priced = False
+    for model, long_context, counts, hour, version in groups:
+        price = _rates(model, version)
+        if price is None:
+            continue
+        priced = True
+        inp, cached, write, out = (max(0, int(x or 0)) for x in counts)
+        cached = min(inp, cached)
+        write = min(inp - cached, write)
+        hour = min(write, max(0, hour))
+        if long_context and price_key(model) == "claude-haiku-5-5":
+            price = tuple(5 * rate for rate in price)
+        p_in, p_read, p_write, p_out = price[:4]
+        if long_context and price_key(model).startswith(("gpt-6", "gpt-5-6")):
+            p_in, p_read, p_write, p_out = 2 * p_in, 2 * p_read, 2 * p_write, 1.5 * p_out
+        parts[0] += (inp - cached - write) * p_in / 1e6
+        parts[1] += cached * p_read / 1e6
+        parts[2] += ((write - hour) * p_write + hour * (price[4] if len(price) > 4 else p_write)) / 1e6
+        parts[3] += out * p_out / 1e6
+    return (sum(parts), *parts) if priced else None
 
 
 def session_cost(s) -> float | None:
@@ -3395,11 +4136,184 @@ def session_cost(s) -> float | None:
     return parts[0] if parts else None
 
 
+def _add_daily_usage(sess, stamp, model, long_context, inp, cached, write, out,
+                     hour=0, requests=1, version=None):
+    """Keep one cell per local date and price class, not one per request."""
+    local = _local_time(stamp)
+    if local is None:
+        return  # Undated usage counts toward the agent, never toward today.
+    day = local.date().isoformat()
+    key = (day, model, long_context, version)
+    cell = sess.daily_usage.setdefault(key, [0, 0, 0, 0, 0, 0, stamp, stamp])
+    for i, value in enumerate((inp, cached, write, out, hour, requests)):
+        cell[i] += value
+    if requests < 0 and not any(cell[:6]):
+        del sess.daily_usage[key]
+        return
+    cell[6] = min(cell[6], stamp)
+    cell[7] = max(cell[7], stamp)
+
+
+def first_usage_ts(sess):
+    return min((v[6] for v in getattr(sess, "daily_usage", {}).values()), default=None)
+
+
+def _daily_snapshot(sess):
+    """Save counts so archived and live sessions use the same price table."""
+    data = {}
+    for (day, model, long_context, _version), counts in sess.daily_usage.items():
+        if isinstance(model, int):
+            model = sess._model_names.get(model, "")
+        data.setdefault(day, []).append([model, long_context, *counts])
+    return data
+
+
+class DailyCost:
+    """One calendar day or subtotal. None means no priced usage is available."""
+
+    def __init__(self, date=None):
+        self.date = date
+        self.usd = None
+        self.parts = [0.0] * 4
+        self.partial = False
+        self.unpriced_tokens = 0
+        self.parent_model_usd = 0.0
+        self.input = self.cached = self.write = self.output = self.requests = 0
+        self.earliest_ts = self.latest_ts = None
+        self.providers = {}
+        self.models = {}
+        self._agents = set()
+
+    @property
+    def tokens(self):
+        return self.input + self.output
+
+    @property
+    def agents(self):
+        return len(self._agents)
+
+    def _merge(self, other):
+        self._agents.update(other._agents)
+        self.input += other.input
+        self.output += other.output
+        self.cached += other.cached
+        self.write += other.write
+        self.requests += other.requests
+        self.unpriced_tokens += other.unpriced_tokens
+        self.parent_model_usd += other.parent_model_usd
+        if other.earliest_ts is not None:
+            if self.earliest_ts is None or other.earliest_ts < self.earliest_ts:
+                self.earliest_ts = other.earliest_ts
+            if self.latest_ts is None or other.latest_ts > self.latest_ts:
+                self.latest_ts = other.latest_ts
+        if other.usd is not None:
+            self.usd = (self.usd or 0) + other.usd
+            for i, amount in enumerate(other.parts):
+                self.parts[i] += amount
+        self.partial |= other.partial
+
+    def _add_group(self, key, group, *, parent_model=""):
+        model, long_context, inp, cached, write, out, hour, requests, start, end = group
+        inferred = bool(parent_model and not model)
+        if inferred:
+            model = parent_model
+        if not (inp or out):
+            return
+        item = DailyCost(self.date)
+        item._agents.add(key)
+        item.input, item.cached, item.write, item.output = inp, cached, write, out
+        item.requests, item.earliest_ts, item.latest_ts = requests, start, end
+        parts = _priced_parts([(model, long_context, (inp, cached, write, out), hour,
+                                _price_version(model, start))])
+        if parts is None:
+            item.partial = True
+            item.unpriced_tokens = item.tokens
+        else:
+            item.usd, *item.parts = parts
+            if inferred:
+                item.parent_model_usd = item.usd
+        self._merge(item)
+        self.providers.setdefault(key.partition(":")[0], DailyCost(self.date))._merge(item)
+        self.models.setdefault(model or "unknown", DailyCost(self.date))._merge(item)
+
+
+def sum_daily_costs(days):
+    """Sum a date range while counting sessions spanning several days once."""
+    total = DailyCost()
+    for day in days:
+        total._merge(day)
+        for source, target in ((day.providers, total.providers), (day.models, total.models)):
+            for name, cost in source.items():
+                target.setdefault(name, DailyCost())._merge(cost)
+    return total
+
+
+def daily_costs(m, now, days=7, *, provider="", sessions=None, offset=0):
+    """Local calendar days, oldest first. Complete live scans replace saved rows.
+
+    By default include all providers and archived agents. Supplying sessions
+    limits both live and historical data to these identities.
+    """
+    last = datetime.fromtimestamp(now).date() - timedelta(days=offset)
+    # Repeated keystrokes and resizes reuse the same immutable generation.
+    # Filtered trees have their own scope. Never reuse an unfiltered total.
+    cache = getattr(m, "_frame_cache", None) if sessions is None else None
+    cache_key = ("cost", last, days, provider)
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
+    result = {}
+    for i in reversed(range(days)):
+        day = last - timedelta(days=i)
+        result[day.isoformat()] = DailyCost(day)
+    sources = m.sessions.values() if sessions is None else sessions
+    live = {f"{s.provider}:{s.id or s.path}": s for s in sources
+            if not provider or s.provider == provider}
+    saved = m.history.sessions
+    keys = dict.fromkeys((*saved, *live)) if sessions is None else live
+    for key in keys:
+        if provider and not key.startswith(provider + ":"):
+            continue
+        sess = live.get(key)
+        entry = saved.get(key, {})
+        if sess is not None and sess.history_complete:
+            usage = _daily_snapshot(sess)
+            estimate = getattr(sess, "parent_estimate", None)
+        else:
+            usage = entry.get("daily_usage")
+            estimate = entry.get("parent_estimate") or (entry.get("reconciliation") or {}).get("model_estimate")
+        parent_model = (estimate or {}).get("model", "") if key.startswith("agy:") else ""
+        if usage is not None:
+            for stamp, groups in usage.items():
+                if stamp in result:
+                    for group in groups:
+                        result[stamp]._add_group(key, group, parent_model=parent_model)
+            continue
+
+        # Only the surviving branch counts use the inferred model. Preserve the
+        # hour and token classes without inventing request counts or exact times.
+        for hour, cell in (entry.get("hourly") or {}).items():
+            try:
+                stamp = datetime.fromtimestamp(int(hour)).date().isoformat()
+            except (TypeError, ValueError, OverflowError, OSError):
+                continue
+            if stamp not in result:
+                continue
+            if isinstance(cell, (int, float)):
+                cell = [cell, 0, 0, 0]
+            out, cached, raw, write = cell
+            result[stamp]._add_group(key, ["", False, cached + raw + write, cached, write,
+                                          out, 0, 0, None, None], parent_model=parent_model)
+    amounts = list(result.values())
+    if cache is not None:
+        cache[cache_key] = amounts
+    return amounts
+
+
 def fmt_usd(v: float) -> str:
     if v >= 1000:
-        return f"${v / 1000:.1f}k"
-    if v >= 100:
-        return f"${v:.0f}"
+        return f"${v / 1000:.2f}k"
+    if 0 < v < 0.005:
+        return "<$0.01"
     return f"${v:.2f}"
 
 
@@ -3407,28 +4321,29 @@ def add_cost_line(c: Line, s) -> None:
     """Append the estimated cost and its token-class breakdown to a detail row."""
     parts = cost_parts(s)
     if parts is None:
-        c.add(f"no official price for {s.model or 'this model'}", "dim")
+        c.add(_ui(f"{s.model or '该模型'} 暂无报价", f"no rate for {s.model or 'this model'}"), "muted")
         return
     total, in_cost, cached_cost, write_cost, out_cost = parts
     c.add(f"≈ ${total:,.2f}", "num")
-    c.add(f" · in ${in_cost:,.2f}", "dim")
-    if cached_cost:
-        c.add(f" · cache read ${cached_cost:,.2f}", "dim")
-    if write_cost:
-        c.add(f" · cache write ${write_cost:,.2f}", "dim")
-    c.add(f" · out ${out_cost:,.2f}", "dim")
+    if cost_incomplete(s):
+        c.add(_ui(" +? 已计价小计", " +? partial"), "gold")
+    for label, value in ((_ui("输入", "in"), in_cost), (_ui("缓存读取", "cache read"), cached_cost),
+                         (_ui("缓存写入", "cache write"), write_cost), (_ui("输出", "out"), out_cost)):
+        if value:
+            c.add(f"  /  {label} ${value:,.2f}", "muted")
 
 
 def safe_tps(s: Session, now: float | None = None) -> float | None:
     """Plausible live tok/s.  Only running agents have a "now" number; a finished
     agent keeps history in OUT and the trend sparkline, not a live rate."""
-    if not s.running:
+    if not s.running or is_auto_review(s):
         return None
-    tps = s.window_tps()
-    limit = 400 if getattr(s, "provider", "") == "agy" else 120
-    if tps is None or not (0 < tps < limit):
+    now = time.time() if now is None else now
+    samples = getattr(s, "samples", None)
+    if samples and now - samples[-1][0] >= RATE_WINDOW:
         return None
-    return tps
+    tps = s.window_tps(now=now)
+    return tps if tps and math.isfinite(tps) and tps > 0 else None
 
 
 def display_tps(s: Session, now: float) -> tuple[float | None, bool]:
@@ -3438,7 +4353,7 @@ def display_tps(s: Session, now: float) -> tuple[float | None, bool]:
         return tps, False
     last = getattr(s, "last_tps", None)
     last_ts = getattr(s, "last_tps_ts", 0.0)
-    if last and s.running and now - last_ts < 1800:
+    if last and s.running and math.isfinite(last) and 0 <= now - last_ts < 1800:
         return last, True
     return None, False
 
@@ -3449,13 +4364,11 @@ def display_tps(s: Session, now: float) -> tuple[float | None, bool]:
 def panel_top(title: Line, right: str, width: int) -> Line:
     """╭─ title ─────── right ─╮ stretched to exactly width-1 cells."""
     line = Line().add(f"{G.tl}{G.h} ", "dim")
-    used_title = title.width()
+    title.fit(max(0, width - 12))
     line.spans.extend(title.spans)
-    right = clipw(right, max(0, width - 20))
-    fill = width - 1 - 3 - used_title - 1 - dwidth(right) - 3
-    line.add(" " * max(1, fill), "dim")
-    line.add(f" {right} ", "dim")
-    line.add(f"{G.h}{G.tr}", "dim")
+    right = clipw(right, max(0, width - line.width() - 6))
+    line.add(" " * max(1, width - line.width() - dwidth(right) - 5), "dim")
+    line.add(f" {right} {G.h}{G.tr}", "dim")
     return line.fit(width - 1).pad(width - 1, "dim")
 
 
@@ -3488,158 +4401,296 @@ def panel_bottom(width: int) -> Line:
 
 
 def columns(width: int) -> list[tuple[str, int, str]]:
-    cols: list[tuple[str, int, str]] = [
-        ("name", 26, "left"),
-        ("state", 20, "left"),
-        ("model", 19, "left"),
-        ("cache", 6, "right"),
-        ("ctx", 17, "left"),
-        ("out", 7, "right"),
-        ("cost", 8, "right"),
-        ("tps", 6, "right"),
-        ("trend", 13, "left"),
-        ("age", 7, "right"),
+    """Always keep both money and output rate, even in a split tmux pane."""
+    cols = [
+        ("name", 17, "left"), ("state", 14, "left"), ("model", 18, "left"),
+        ("cache", 6, "right"), ("ctx", 15, "left"), ("out", 7, "right"),
+        ("cost", 10, "right"), ("tps", 7, "right"), ("trend", 13, "left"),
+        ("age", 6, "right"),
     ]
-
-    def total(cs):
-        return 2 + sum(c[1] for c in cs) + 2 * (len(cs) - 1)
-
-    for drop in ("trend", "model", "ctx", "cost"):
-        if total(cols) <= width - 2:
+    def spare():
+        return width - 1 - sum(w + 2 for _, w, _ in cols)
+    for drop in ("trend", "age", "ctx", "model", "cache", "out", "state"):
+        if spare() >= 0:
             break
-        cols = [c for c in cols if c[0] != drop] or cols
-    spare = width - 2 - total(cols)
-    if spare > 0 and cols:
-        take_name = int(spare * 0.6)
-        cols[0] = (cols[0][0], cols[0][1] + take_name, cols[0][2])
-        if len(cols) > 1:
-            cols[1] = (cols[1][0], cols[1][1] + (spare - take_name), cols[1][2])
+        cols = [c for c in cols if c[0] != drop]
+    room = spare()
+    state = min(10, max(0, room // 3)) if cols[1][0] == "state" else 0
+    cols[0] = ("name", max(4, 17 + room - state), "left")
+    if state:
+        cols[1] = ("state", 14 + state, "left")
     return cols
 
 
 def table_header(cols, width: int) -> list[Line]:
-    names = {"name": "AGENT", "state": "STATE", "model": "MODEL", "cache": "CACHE",
-             "ctx": "CONTEXT", "out": "OUT", "cost": "COST", "tps": "TOK/S",
-             "trend": "TREND", "age": "AGE"}
+    names = {"name": _ui("会话", "Agent"), "state": _ui("状态", "State"), "model": _ui("模型", "Model"),
+             "cache": _ui("命中率", "Hit"), "ctx": _ui("上下文", "Context"), "out": _ui("输出", "Output"),
+             "cost": _ui("预估费用", "Est. cost"), "tps": "tok/s", "trend": _ui("趋势 · 5 分钟", "Trend / 5m"),
+             "age": _ui("时长", "Age")}
     line = Line().add("  ", "")
     for i, (key, cw, align) in enumerate(cols):
         if i:
             line.add("  ", "")
-        fit_cell(line, names[key], cw, align, "dim")
-    rule = Line().add("  ", "").add(G.h * (sum(c[1] for c in cols) + 2 * (len(cols) - 1)), "dim")
-    return [line.fit(width - 1).pad(width - 1, "dim"), rule.fit(width - 1)]
+        fit_cell(line, names[key], cw, align, "ice" if key in ("name", "cost", "tps") else "muted")
+    # The second row receives the tree legend and viewport position in render.
+    return [line.fit(width - 1).pad(width - 1), Line()]
 
 
 def provider_section(prov: str, items, width: int) -> Line:
-    """Coloured divider that groups one provider's agents."""
+    """Counts and sums do not change when a branch is opened."""
     _, style = PROVIDER_TAG.get(prov, ("cx", "p_codex"))
+    roots = sum(d == 0 for d, _, _ in items)
     label = PROVIDER_LABEL.get(prov, prov)
-    running = sum(1 for _, _, s, _ in items if s.running)
-    prompt = sum(getattr(s, "prompt_tokens", 0) for _, _, s, _ in items)
-    cached = sum(getattr(s, "cached_tokens", 0) for _, _, s, _ in items)
-    stats = f"{len(items)} agent{'s' if len(items) != 1 else ''} · {running} running"
-    if prompt:
-        stats += f" · cache {100.0 * cached / prompt:.0f}%"
-    line = Line().add(f"{G.h * 2} ", style).add(label, style).add(" ", style)
-    right = f" {stats} {G.h * 2}"
-    fill = width - 2 - line.width() - dwidth(right)
-    line.add(G.h * max(1, fill), "dim")
-    line.add(right, "dim")
-    return line.fit(width - 1)
+    if prov == "live":
+        label, style = "LIVE", "mint"
+    running = sum(s.running for _, s, _ in items)
+    stats = _ui(f"{roots} 根会话  /  {len(items) - roots} 子代理",
+                f"{roots} {'root' if roots == 1 else 'roots'}  /  {len(items) - roots} sub")
+    if running:
+        stats += _ui(f"  /  {running} 运行中", f"  /  {running} running") if width >= 55 else f"  {G.icons['run']}{running}"
+    if dwidth(label + stats) + 7 > width:
+        stats = f"{roots}  /  +{len(items) - roots}" + (f"  {G.icons['run']}{running}" if running else "")
+    line = Line().add(f"{G.h * 2} {label} ", style)
+    return line.add(G.h * max(1, width - line.width() - dwidth(stats) - 2), "grid").add(" " + stats, "muted").fit(width - 1)
 
 
-def _by_id(rows) -> dict:
-    return {getattr(s, "id", None): s for _, s, _ in rows if getattr(s, "id", None)}
+def row_id(s):
+    return s.id or s.path
 
 
-def visible_rows(rows, expand_all: bool = False, expand_ids: set[str] | None = None):
-    """Roots always; a child only when every ancestor is expanded."""
-    if expand_all:
-        return rows
-    expand_ids = expand_ids or set()
-    index = _by_id(rows)
+def root_groups(rows):
+    groups = []
+    for row in rows:
+        if row[0] == 0 or not groups:
+            groups.append([])
+        groups[-1].append(row)
+    return groups
+
+
+def _activity_order(s):
+    return not s.running, -(s.last_event or s.mtime or 0)
+
+
+def tree_priority(group):
+    return min(_activity_order(s) for _, s, _ in group)
+
+
+def step_limit(limit, total, direction):
+    """Step from what is actually shown, skipping limits beyond the last root."""
+    if total < 2:
+        return limit
+    current = min(limit, total)
+    if direction < 0:
+        return max((v for v in ROW_STEPS if v < current), default=1)
+    if current == total:
+        return limit
+    nxt = next(v for v in ROW_STEPS if v > current)
+    return ALL_ROOTS if nxt >= total else nxt
+
+
+def apply_view(rows, text="", focus=None):
+    """Search whole trees before applying the root budget, preserving totals."""
+    needle = text.casefold()
+    def matches(s):
+        return needle in " ".join(str(x or "") for x in (
+            s.name(), s.cwd, s.model, s.provider, s.id, s.agent_path)).casefold()
+    return [row for group in root_groups(rows)
+            if not focus or row_id(group[0][1]) == focus
+            if not text or any(matches(s) for _, s, _ in group)
+            for row in group]
+
+
+def limit_roots(rows, limit, live_order=None):
+    # Use the same order for the root budget and the tree. Otherwise two busy
+    # agents just above and below the cutoff swap places on every message.
+    order_by_id = live_order or {}
+    ranked = [(order_by_id.get(row_id(group[0][1])) or tree_priority(group), group)
+              for group in root_groups(rows)]
+    ranked.sort(key=lambda pair: pair[0])
+    order = {p: i for i, p in enumerate(PROVIDER_ORDER)}
+    def section(pair):
+        (idle, _), group = pair
+        return order.get(group[0][1].provider, len(order)) if idle else -1
+
+    return [row for _, group in sorted(ranked[:limit], key=section) for row in group]
+
+
+def is_open(s, expand_all, exceptions):
+    return bool(expand_all) != (row_id(s) in (exceptions or ()))
+
+
+def list_view_top(selected, height, count, previous):
+    """Keep the viewport stationary until the cursor reaches an edge."""
+    if previous is None:
+        previous = selected - height // 2
+    margin = 1 if height >= 4 else 0
+    first = selected - height + 1 + margin
+    last = selected - margin
+    top = min(last, max(first, previous))
+    return max(0, min(top, count - height))
+
+
+class MoreChildren:
+    """A selectable control in the viewport only, never a session or a charge."""
+
+    def __init__(self, parent, first_hidden, limit, total):
+        self.id = f"more:{parent}"
+        self.parent = parent
+        self.first_hidden = first_hidden
+        self.limit = limit
+        self.total = total
+
+    def line(self, prefix, width):
+        n = min(CHILD_BATCH, self.total - self.limit)
+        action = _ui(f"再显示 {n} 个", f"Show {n} more")
+        hint = _glyph("Enter / →", "Enter / l")
+        count = f"{self.limit}/{self.total}"
+        room = max(0, width - dwidth(action + hint + count) - 7)
+        return (Line().add("  " + clipw(prefix, room), "grid").add(action, "ice")
+                .add(f"  {count}  ", "muted").add(hint, "mint").fit(width))
+
+
+def visible_rows(rows, expand_all=False, expand_ids=None, child_limits=None):
+    """Page direct children independently. A hidden child hides its entire subtree."""
     out = []
-    for depth, s, prefix in rows:
-        if depth == 0:
-            out.append((depth, s, prefix))
+    hidden_below = None
+    limits = child_limits or {}
+    totals = Counter(s.parent for depth, s, _ in rows if depth) if not expand_all else {}
+    seen = Counter()
+    for row in rows:
+        depth, s, prefix = row
+        if hidden_below is not None and depth > hidden_below:
             continue
-        ok = True
-        cursor = s
-        seen: set[str] = set()
-        while getattr(cursor, "parent", None) in index and cursor.parent not in seen:
-            seen.add(cursor.parent)
-            if cursor.parent not in expand_ids:
-                ok = False
-                break
-            cursor = index[cursor.parent]
-        if ok:
-            out.append((depth, s, prefix))
+        if depth and not expand_all:
+            limit = limits.get(s.parent, CHILD_BATCH)
+            seen[s.parent] += 1
+            if seen[s.parent] > limit:
+                if seen[s.parent] == limit + 1:
+                    more = MoreChildren(s.parent, row_id(s), limit, totals[s.parent])
+                    out.append((depth, more, prefix[:-len(G.te)] + G.le))
+                hidden_below = depth
+                continue
+        out.append(row)
+        hidden_below = None if is_open(s, expand_all, expand_ids) else depth
     return out
 
 
-def apply_view(rows, text: str = "", focus: str | None = None):
-    """Filter by search text and/or focus on one root's subtree."""
-    if focus:
-        by_id = {getattr(s, "id", None): s for _, s, _ in rows}
-        keep = {focus}
-        changed = True
-        while changed:
-            changed = False
-            for _, s, _ in rows:
-                if getattr(s, "parent", None) in keep and getattr(s, "id", None) not in keep:
-                    keep.add(getattr(s, "id", None))
-                    changed = True
-        rows = [r for r in rows if getattr(r[1], "id", None) in keep]
-    if text:
-        needle = text.lower()
-        by_id = {getattr(s, "id", None): s for _, s, _ in rows}
-        hits: set[str | None] = set()
-        for _, s, _ in rows:
-            hay = " ".join(
-                str(part)
-                for part in (
-                    s.name(),
-                    getattr(s, "cwd", ""),
-                    getattr(s, "model", ""),
-                    getattr(s, "provider", ""),
-                    getattr(s, "id", ""),
-                )
-            ).lower()
-            if needle in hay:
-                hits.add(getattr(s, "id", None))
-        keep = set(hits)
-        for sid in list(hits):
-            cursor = by_id.get(sid)
-            guard = 0
-            while cursor is not None and getattr(cursor, "parent", None) in by_id and guard < 20:
-                keep.add(cursor.parent)
-                cursor = by_id[cursor.parent]
-                guard += 1
-        rows = [r for r in rows if getattr(r[1], "id", None) in keep]
-    return rows
-
-
-def child_counts(rows) -> dict[str, int]:
-    """Number of descendants per root agent."""
-    index = _by_id(rows)
-    counts: dict[str, int] = {getattr(s, "id", None): 0 for depth, s, _ in rows if depth == 0}
+def reveal_child(rows, anchor, opened, limits):
+    """Extend only open pages along the path to a selection displaced by a refresh."""
+    path = []
+    offsets = Counter()
     for depth, s, _ in rows:
-        if depth == 0:
+        del path[depth:]
+        if depth:
+            offsets[s.parent] += 1
+        path.append((s.parent, offsets[s.parent]))
+        if row_id(s) != anchor:
             continue
-        cursor = s
-        seen: set[str] = set()
-        while getattr(cursor, "parent", None) in index and cursor.parent not in seen:
-            seen.add(cursor.parent)
-            cursor = index[cursor.parent]
-        if getattr(cursor, "id", None) in counts:
-            counts[cursor.id] += 1
-    return counts
+        changed = False
+        for parent, position in path[1:]:
+            if parent not in opened:
+                break
+            if position > limits.get(parent, CHILD_BATCH):
+                limits[parent] = math.ceil(position / CHILD_BATCH) * CHILD_BATCH
+                changed = True
+        return changed
+    return False
 
 
-def agent_row(depth: int, s: Session, prefix: str, cols, now: float, tag: str = "", kids: int = 0) -> Line:
+def tree_move(rows, shown, index, action, expand_all, exceptions, child_limits=None):
+    """Open -> first child, close -> parent. Always return a visible anchor."""
+    depth, s, _ = shown[index]
+    if isinstance(s, MoreChildren):
+        if action == "left" or child_limits is None:
+            return s.parent
+        child_limits[s.parent] = s.limit + CHILD_BATCH
+        return s.first_hidden
+    sid = row_id(s)
+    has_children = any(child.parent == sid and d == depth + 1 for d, child, _ in rows)
+    opened = has_children and is_open(s, expand_all, exceptions)
+    if action == "right" and opened:
+        return row_id(shown[index + 1][1])
+    if action == "left" and not opened:
+        return s.parent if depth else sid
+    if has_children:
+        if opened and child_limits is not None:
+            child_limits.pop(sid, None)
+        if sid in exceptions:
+            exceptions.remove(sid)
+        else:
+            exceptions.add(sid)
+    return sid
+
+
+class TreeUsage:
+    """One subtree; each child subtotal is added to its parent exactly once."""
+    def __init__(self, s, now):
+        self.count = 1
+        self.running = int(s.running)
+        self.last_live = (s.last_event or s.mtime or 0) if s.running else 0
+        self.trends = [s.samples] if len(s.samples) >= 2 and s.samples[-1][0] > now - 300 else []
+        self.usd = session_cost(s)
+        self.partial = cost_incomplete(s)
+        self.tps = safe_tps(s, now)
+        self.out = (s.totals or {}).get("output_tokens") or 0
+
+    def merge(self, child):
+        self.count += child.count
+        self.running += child.running
+        self.last_live = max(self.last_live, child.last_live)
+        self.trends.extend(child.trends)
+        self.out += child.out
+        self.partial |= child.partial
+        if child.usd is not None:
+            self.usd = (self.usd or 0) + child.usd
+        if child.tps is not None:
+            self.tps = (self.tps or 0) + child.tps
+
+    def cost_text(self):
+        return "-" if self.usd is None else fmt_usd(self.usd) + ("+?" if self.partial else "")
+
+
+def subtree_totals(rows, now):
+    totals = {}
+    stack, parents = [], []
+    for depth, s, _ in rows:
+        del stack[depth:]
+        totals[row_id(s)] = current = TreeUsage(s, now)
+        if stack:
+            parents.append((stack[-1], current))
+        stack.append(current)
+    for parent, child in reversed(parents):
+        parent.merge(child)
+    return totals
+
+
+def speed_cell(tps, running):
+    if tps is not None:
+        return f"{tps:.1f}", "ok"
+    if running:
+        return ("…" if G.h != "-" else "wait"), "warn"
+    return "-", "dim"
+
+
+def add_family_line(c, total):
+    c.add(_ui(f"{total.count} 个会话", f"{total.count} agents"), "ice")
+    c.add(f"  {total.cost_text()}", "gold" if total.partial else "num")
+    speed, style = speed_cell(total.tps, total.running)
+    c.add(f"  {speed} tok/s", style)
+    c.add(_ui(f"  输出 {num(total.out)}  {total.running} 运行中",
+              f"  {num(total.out)} out  {total.running} running"), "muted")
+
+
+def agent_row(depth, s, prefix, cols, now, tag="", total=None, opened=False) -> Line:
     level, icon, label = state_cell(s, now)
+    total = total or TreeUsage(s, now)
+    kids = total.count - 1
+    folded = kids and not opened
+    live_kids = total.running - int(s.running) if folded else 0
+    if live_kids and not s.running:
+        level, icon, label = "ok", G.icons["run"], f"{live_kids} sub live"
     line = Line()
-    _, pstyle = PROVIDER_TAG.get(getattr(s, "provider", "codex"), ("cx", "p_codex"))
+    provider, pstyle = PROVIDER_TAG.get(getattr(s, "provider", "codex"), ("cx", "p_codex"))
     if depth == 0:
         line.add(G.gutter + " ", pstyle)
     else:
@@ -3649,27 +4700,27 @@ def agent_row(depth: int, s: Session, prefix: str, cols, now: float, tag: str = 
         if ci:
             line.add("  ", "")
         if key == "name":
-            _, pstyle = PROVIDER_TAG.get(getattr(s, "provider", "codex"), ("cx", "p_codex"))
-            kid_txt = f" +{kids}" if kids else ""
-            tag_txt = f" · {tag}" if (depth == 0 and tag) else ""
-            while True:
-                reserved = dwidth(prefix) + dwidth(kid_txt) + dwidth(tag_txt)
-                if cw - reserved >= 8 or not (tag_txt or kid_txt):
-                    break
-                if tag_txt:
-                    tag_txt = ""
-                else:
-                    kid_txt = ""
-            room = max(1, cw - dwidth(prefix) - dwidth(kid_txt) - dwidth(tag_txt))
-            name = clipw(s.name(), room)
-            line.add(prefix, "dim")
-            line.add(name, pstyle)
-            if kid_txt:
-                line.add(kid_txt, "dim")
-            if tag_txt:
-                line.add(tag_txt, "dim")
-            used = dwidth(prefix) + dwidth(name) + dwidth(kid_txt) + dwidth(tag_txt)
-            line.add(" " * max(0, cw - used), "")
+            if not depth and total.running:
+                line.add(provider + " ", pstyle)
+                cw -= len(provider) + 1
+            marker = ("v " if opened else "> ") if G.h == "-" else ("▾ " if opened else "▸ ")
+            marker = marker if kids else "  "
+            count = f" +{kids}" if kids else ""
+            badge = ""
+            if live_kids and (s.running or not any(k == "state" for k, _, _ in cols)):
+                badge = f" {G.icons['run']}{live_kids}"
+                cw -= dwidth(badge)
+            tag_txt = f" · {tag}" if tag else ""
+            if cw - dwidth(prefix + marker + count + tag_txt) < 9:
+                tag_txt = ""
+            if cw < dwidth(marker + count) + 4:
+                count = ""
+            prefix = clipw(prefix, max(0, cw - dwidth(marker + count) - 5))
+            name_w = cw - dwidth(prefix + marker + count + tag_txt)
+            name = clipw(" ".join(s.name().split()), name_w)
+            line.add(prefix, "dim").add(marker, "accent")
+            line.add(name, pstyle).add(count, "sub").add(badge, "ok").add(tag_txt, "dim")
+            line.add(" " * max(0, name_w - dwidth(name)))
         elif key == "state":
             txt = clipw(label, max(0, cw - 2))
             line.add(icon + " ", level)
@@ -3698,24 +4749,22 @@ def agent_row(depth: int, s: Session, prefix: str, cols, now: float, tag: str = 
                 line.add(f" {pct:3.0f}%", "num")
                 line.add(" " * max(0, cw - 15), "")
         elif key == "out":
-            fit_cell(line, num((s.totals or {}).get("output_tokens")), cw, "right", "num")
+            fit_cell(line, num(total.out if folded else (s.totals or {}).get("output_tokens")), cw, "right", "num")
         elif key == "cost":
-            value = session_cost(s)
-            fit_cell(line, fmt_usd(value) if value is not None else "-", cw, "right",
-                     "num" if value is not None else "dim")
+            own = total if not opened else TreeUsage(s, now)
+            fit_cell(line, own.cost_text(), cw, "right", "warn" if own.partial else "num")
         elif key == "tps":
-            tps, stale = display_tps(s, now)
-            if tps is None:
-                fit_cell(line, "-", cw, "right", "dim")
-            elif stale:
-                fit_cell(line, f"{tps:.1f}~", cw, "right", "dim")
-            else:
-                fit_cell(line, f"{tps:.1f}", cw, "right", "ok")
+            tps = total.tps if folded else safe_tps(s, now)
+            running = total.running if folded else s.running
+            txt, style = speed_cell(tps, running)
+            fit_cell(line, txt, cw, "right", style)
         elif key == "trend":
-            trend = sparkline(s, max(4, cw - 1)) if (s.running or now - (s.last_event or 0) < 300) else ""
-            fit_cell(line, trend or "·", cw, "left", "accent" if trend else "dim")
+            trend = sparkline(s, max(4, cw - 1), now=now, series=total.trends if folded else None)
+            fit_cell(line, trend, cw, "left", "accent")
         elif key == "age":
-            if s.running and s.turn_start:
+            if live_kids and not s.running and total.last_live:
+                age = now - total.last_live
+            elif s.running and s.turn_start:
                 age = now - s.turn_start
             elif s.last_turn.get("end"):
                 age = now - s.last_turn["end"]
@@ -3728,437 +4777,982 @@ def agent_row(depth: int, s: Session, prefix: str, cols, now: float, tag: str = 
 # --------------------------------------------------------------------------- render
 
 
-BRAILLE_BITS = ((0x01, 0x02, 0x04, 0x40), (0x08, 0x10, 0x20, 0x80))
+def _stats_snapshot(m: Monitor, now: float, sessions: list, span_hours: int):
+    """Overlay unsaved scan and tail deltas on the per-session history snapshot."""
+    hourly = m.history.hourly_series(now, span_hours)
+    tools = m.history.tool_totals()
+    saved = m.history.sessions
+
+    # Keep the unfinished 5-minute interval out of rate averages and peaks.
+    end = int(now // 300) * 300
+    first = end - 6 * 3600
+    first_hour = int(now // 3600 - span_hours + 1) * 3600
+    recent = [[0, 0, 0, 0] for _ in range(72)]
+    calls = {}
+    for s in sessions:
+        key = f"{s.provider}:{s.id or s.path}"
+        entry = saved.get(key, {})
+        persisted = Counter(entry.get("tools") or {})
+        live = Counter(getattr(s, "scan_tools", {}))
+        live.update(getattr(s, "tool_counts", {}))
+        # Replace previously recorded totals when the whole source is available.
+        complete = getattr(s, "history_complete", False)
+        if complete:
+            tools.subtract(persisted)
+            tools.update(live)
+            calls[id(s)] = sum(live.values())
+        else:
+            tools.update(live - persisted)
+            calls[id(s)] = sum((live | persisted).values())
+
+        hours = {}
+        for source in (getattr(s, "scan_buckets", {}), getattr(s, "buckets", {})):
+            for slot, cell in source.items():
+                if slot < min(first, first_hour) or slot > now:
+                    continue
+                if isinstance(cell, (int, float)):
+                    cell = [int(cell), 0, 0, 0]
+                if first <= slot < end:
+                    bucket = recent[(slot - first) // 300]
+                    for i in range(4):
+                        bucket[i] += cell[i]
+                bucket_add(hours, slot // 3600 * 3600, *cell)
+        if complete:
+            for old_hour in (entry.get("hourly") or {}):
+                hours.setdefault(int(old_hour), [0, 0, 0, 0])
+        for hour, cell in hours.items():
+            pos = (hour - first_hour) // 3600
+            if not 0 <= pos < len(hourly):
+                continue
+            old = (entry.get("hourly") or {}).get(str(hour), [0, 0, 0, 0])
+            if isinstance(old, (int, float)):
+                old = [int(old), 0, 0, 0]
+            for i in range(4):
+                delta = cell[i] - old[i]
+                hourly[pos][i] += delta if complete else max(0, delta)
+    return hourly, recent, +tools, calls
 
 
-def braille_chart(values: list[float], width: int, height: int) -> list[str]:
-    """Area chart at 2x4 sub-cell resolution per character."""
-    if not values or width <= 0 or height <= 0:
-        return []
-    cols, rows = width * 2, height * 4
+def _stats_plot(values, width, height, start, end, fmt, style) -> list[Line]:
+    """Compress by peak, preserving narrow spikes and the last time interval."""
+    peak = max(values, default=0)
+    gutter = max(7, dwidth(fmt(peak))) + 1
+    size = max(1, width - gutter)
     n = len(values)
-    if n > cols:
-        step = n / cols
-        reduced = [
-            max(values[int(i * step) : max(int((i + 1) * step), int(i * step) + 1)] or [0])
-            for i in range(cols)
-        ]
+    if not peak:
+        return [Line().add("No tokens recorded in this period", "dim")]
+    samples = []
+    for x in range(size):
+        lo = x * n // size
+        hi = max(lo + 1, (x + 1) * n // size)
+        samples.append(max(values[lo:hi]))
+    result = []
+    for row in range(height):
+        label = fmt(peak) if row == 0 else ("0" if row == height - 1 else "")
+        line = Line().add(label.rjust(gutter - 1) + " ", "dim")
+        bars = []
+        for value in samples:
+            frac = value / peak * height - (height - row - 1)
+            if frac >= 1:
+                bars.append(G.block)
+            elif frac > 0:
+                bars.append(G.spark[max(1, round(frac * (len(G.spark) - 1)))])
+            else:
+                bars.append(" ")
+        result.append(line.add("".join(bars), style))
+    pattern = "%m-%d %H:%M" if end - start >= 23 * 3600 else "%H:%M"
+    left, mid, right = (clock(ts, pattern) for ts in (start, (start + end) / 2, end))
+    ticks = Line().pad(gutter).add(left, "dim")
+    if size >= len(left + mid + right) + 4:
+        ticks.pad(gutter + (size - len(mid)) // 2).add(mid, "dim")
+    ticks.pad(width - len(right)).add(right, "dim")
+    result.append(ticks)
+    return result
+
+
+# --------------------------------------------------------------------------- spend dashboard
+
+
+def _ui(zh, en):
+    return zh if UI_LANG == "zh" and G.h != "-" else en
+
+
+def _glyph(symbol, fallback):
+    return fallback if G.h == "-" else symbol
+
+
+def _dashboard_top(page, status, width, paused):
+    """Use the same navigation, selected page and pause indicator in all views."""
+    pages = [(_ui("会话", "Agents"), "ice"), (_ui("费用", "Spend"), "ice"),
+             (_ui("活动", "Activity"), "iris")]
+    title = Line().add(_glyph("◈ ", "* "), "ice")
+    for index, (label, color) in enumerate(pages):
+        if width < 62 and index != page:
+            continue
+        if title.width() > 2:
+            title.add("  /  ", "grid")
+        title.add(label, color if index == page else "muted")
+    if paused:
+        title.add(_ui("  已暂停", "  PAUSED"), "gold")
+    hint = _ui("Tab 切换视图", "Tab switch") if page else _ui("s 统计", "s stats")
+    if title.width() + dwidth(hint + status) + 15 <= width:
+        title.add("    " + hint, "muted")
+    return panel_top(title, status, width)
+
+
+def _key_legend(actions, width):
+    line = Line().add(" ")
+    for key, what in actions:
+        if line.width() + dwidth(key + what) + 1 > width - 1:
+            break
+        line.add(key, "ice").add(f" {what}  ", "muted")
+    return line.fit(width - 1)
+
+
+def _overview_tiles(tiles, width):
+    """Keep tile boundaries stable as amounts change, wrapping whole time scopes."""
+    cards = []
+    for label, value, note, color in tiles:
+        card = Line().add(G.gutter, color).add(" " + label + " ", "tile_label")
+        card.add(value, "tile_" + color).add(note, "tile_hint")
+        cards.append(card)
+    rows = []
+    while cards:
+        sizes = [cards[0].width()]
+        for card in cards[1:]:
+            size = card.width()
+            if sum(sizes) + 2 * len(sizes) + size > width:
+                break
+            sizes.append(size)
+        count = len(sizes)
+        row = Line()
+        for i, card in enumerate(cards[:count]):
+            if i:
+                row.add("  ")
+            row.spans.extend(card.spans)
+            right = (i + 1) * (width + 2) // count - 2
+            # A long date or unusually large amount can borrow spare room.
+            reserve = sum(sizes[i+1:]) + 2 * (count - i - 1)
+            row.pad(min(right, width - reserve), "tile_hint")
+        rows.append(row)
+        del cards[:count]
+    return rows
+
+
+def _quota_meter(line, percent, period, reset, bar_width=8, show_reset=True, *, compact_at=None):
+    # Match the muted tracks in the daily spend charts while keeping the
+    # quota thresholds distinct from the colors identifying each provider.
+    color = "mint" if percent < 60 else ("gold" if percent < 85 else "bad")
+    if bar_width:
+        # One eighth of a cell is visible even for low, nonzero usage.
+        used = max(0, min(percent, 100))
+        if G.h == "-":
+            _segments(line, [(used, color)], bar_width, 100)
+        else:
+            ticks = max(int(used > 0), round(used * bar_width * 8 / 100))
+            whole, part = divmod(ticks, 8)
+            fill = G.block * whole + ("▏▎▍▌▋▊▉"[part - 1] if part else "")
+            line.add(fill, color).add(G.h * (bar_width - len(fill)), "grid")
+        line.add(" ")
+    line.add(f"{percent:3.0f}%/{period}", "num" if bar_width else color)
+    if show_reset and compact_at is not None:
+        # Seven cells. Within a day the next occurrence of HH:MM is unambiguous.
+        # For later resets show the days and hours left instead of losing the rate.
+        if reset:
+            hours = int((reset - compact_at) // 3600)
+            when = clock(reset, "%H:%M") if hours < 24 else f"{hours // 24}d{hours % 24:02}h"
+            line.add(_glyph(" ↻", " @") + when, "muted")
+        else:
+            line.add(" " * 7)
+    elif show_reset:
+        mark = _glyph(" ↻ ", " -> ")
+        line.add(mark + clock(reset, "%m-%d %H:%M") if reset else " " * (len(mark) + 11), "muted")
+
+
+def _quota_note(line, text, room, style="muted", sep="  /  "):
+    """Keep each annotation intact when the terminal shrinks."""
+    available = room - line.width() - dwidth(text)
+    if available > 0:
+        line.add((sep if len(sep) <= available else " ") + text, style)
+
+
+def _quota_forecast(line, room, used, reset, hours, observed, rate, now, *,
+                    stale_after=3600, prefer_rate=False):
+    """Prefer recent consumption, then a clearly marked average for this window."""
+    def note(*choices, style="muted"):
+        for text in choices:
+            if line.width() + dwidth(text) < room:
+                _quota_note(line, text, room, style, "  ")
+                return True
+        return False
+
+    if reset and now >= reset:
+        note("expired")
+        return
+    age = now - observed if observed else None
+    if age is not None and age > stale_after:
+        stamp = clock(observed, "%H:%M" if clock(observed, "%F") == clock(now, "%F") else "%m-%d %H:%M")
+        as_of = "as of " + stamp
+        if room - line.width() < dwidth(as_of) + 11:
+            as_of = "@" + stamp
+        if not note(as_of, "stale", style="gold"):
+            return
+        if age >= min(hours * 3600, 86400):
+            return
+        rate = None
+    if used >= 100:
+        note("capped", style="bad")
+        return
+    if not used:
+        note("unused", style="muted")
+        return
+
+    average = rate is None
+    if average and observed and reset and hours:
+        elapsed = hours * 3600 - (reset - observed)
+        if QUOTA_MIN_SPAN <= elapsed <= hours * 3600:
+            rate = used * 3600 / elapsed
+    if rate is None:
+        note("sampling" if observed else "pending")
+        return
+    if rate <= 0:
+        if prefer_rate:
+            note("+0.0%/h  flat", "+0.0%/h", "flat", style="mint")
+        else:
+            note("flat", style="mint")
+        return
+    eta = (100 - used) / rate
+    remaining = (reset - observed) / 3600 if reset and observed else None
+    speed = f"{rate:.1f}%/h" if rate >= 0.1 else f"{rate:.2f}%/h"
+    basis = "avg " if average else ""
+    arrow = _glyph("→", "->")
+    if remaining is not None and eta >= remaining:
+        projected = round(used + rate * remaining)
+        result = f"{projected}%"
+        style = "gold" if projected >= 90 else "mint"
     else:
-        reduced = list(values) + [0.0] * (cols - n)
-    top = max(reduced) or 1.0
-    grid = [[0] * cols for _ in range(rows)]
-    for x, value in enumerate(reduced):
-        filled = int(round(value / top * rows))
-        for y in range(rows - filled, rows):
-            if 0 <= y < rows:
-                grid[y][x] = 1
+        # The ETA is anchored at the reading, not the time of the redraw.
+        left = max(0, eta - (age or 0) / 3600)
+        if left <= 0:
+            note("may be capped", "stale", style="gold")
+            return
+        result = f"{left:.1f}".removesuffix(".0") + "h" if left >= 1 else f"{math.ceil(left * 60)}m"
+        style = "bad" if left < 12 else "gold"
+    # Keep the hourly rate next to the projection, even in a shared column.
+    rate_text = basis + speed if average else "+" + speed
+    compact = _glyph("≈", "~") + speed if average else rate_text
+    prefixes = [f"{rate_text} {arrow} "]
+    if prefer_rate:
+        if average:
+            prefixes.append(f"{compact} {arrow} ")
+        prefixes.append(f"{compact} {arrow}")
+    for prefix in prefixes:
+        space = room - line.width() - len(prefix) - len(result)
+        if space >= 1:
+            line.add(" " * min(2, space) + prefix, "muted").add(result, style)
+            return
+    if prefer_rate and note(rate_text, compact, style=style):
+        return
+    note(f"{basis}{arrow} {result}", (basis or arrow) + result, style=style)
+
+
+def _quota_rows(left, right, split):
+    """Keep labels, meters and reset times on shared column boundaries."""
+    def column(items):
+        label_width = max((label.width() for label, _ in items), default=0)
+        lines = []
+        for label, body in items:
+            line = Line()
+            line.spans.extend(label.spans)
+            line.pad(label_width + 1)
+            line.spans.extend(body.spans)
+            lines.append(line)
+        return lines
+
+    if split is not None:
+        a, b = column(left), column(right)
+        lines = []
+        for i in range(max(len(a), len(b))):
+            row = Line()
+            if i < len(a):
+                row.spans.extend(a[i].spans)
+            if i < len(b):
+                row.pad(split).add(f" {G.v} ", "grid")
+                row.spans.extend(b[i].spans)
+            lines.append(row)
+        return lines
+    return column(left + right)
+
+
+def _money(usd, partial=False):
+    if usd is None:
+        return _ui("未计价", "unpriced") if partial else "-"
+    amount = "<$0.01" if 0 < usd < 0.005 else f"${usd:,.2f}"
+    return amount + ("+?" if partial else "")
+
+
+def _cash(day):
+    return _money(day.usd, day.partial)
+
+
+def _period_clock(start, now, short=False):
+    zone = datetime.fromtimestamp(now).astimezone().strftime("%z")
+    fmt = "%m/%d" if short else "%Y/%m/%d"
+    return (f"{start.strftime(fmt)} 00:00 " + _glyph("→", "->") +
+            f" {clock(now, '%m/%d %H:%M')}  UTC{zone[:3]}:{zone[3:]}")
+
+
+def _scope_start(sessions):
+    dates = (first_usage_ts(s) for s in sessions)
+    return min((stamp for stamp in dates if stamp is not None), default=None)
+
+
+def _section(label, size, note="", color="ice"):
+    line = Line().add(G.gutter + " " + label, color)
+    if note and line.width() + 2 + dwidth(note) <= size:
+        line.pad(size - dwidth(note)).add(note, "muted")
+    return line.fit(size)
+
+
+def _paired(left, right, width, ratio=0.54, threshold=106):
+    if width < threshold:
+        return [*left(width), Line(), *right(width)]
+    lw = int((width - 5) * ratio)
+    rw = width - 5 - lw
+    a, b = left(lw), right(rw)
     lines = []
-    for r in range(height):
-        out = []
-        for c in range(width):
-            bits = 0
-            for dx in range(2):
-                for dy in range(4):
-                    if grid[r * 4 + dy][c * 2 + dx]:
-                        bits |= BRAILLE_BITS[dx][dy]
-            out.append(" " if bits == 0 else chr(0x2800 + bits))
-        lines.append("".join(out))
+    for i in range(max(len(a), len(b))):
+        line = a[i] if i < len(a) else Line()
+        line.fit(lw).pad(lw).add(f"  {G.v}  ", "grid")
+        if i < len(b):
+            line.spans.extend(b[i].fit(rw).spans)
+        lines.append(line)
     return lines
 
 
-def stats_body(m: Monitor, now: float, width: int, sessions: list, span_hours: int = 720) -> list[Line]:
-    """Card dashboard: throughput, token burn, history, tools, agents."""
-    body: list[Line] = []
-    card_w = width - 5
-    inner = card_w - 4
+def _percent(n, d):
+    return f"{100 * n / d:.1f}%" if d else "-"
 
-    sessions = [s for s in sessions if getattr(s, "buckets", None) or getattr(s, "scan_buckets", None)]
-    if not sessions:
-        return [panel_row(Line().add(" no sessions loaded", "dim"), width)]
 
-    span = 6 * 3600
-    step = 300
-    slots = [int((now - span) // step * step) + i * step for i in range(span // step + 1)]
-    merged: dict[int, list[int]] = {}
-    tools: Counter = Counter()
-    for sess in sessions:
-        for slot, cell in getattr(sess, "buckets", {}).items():
-            if isinstance(cell, (int, float)):
-                cell = [int(cell), 0, 0, 0]
-            agg = merged.setdefault(slot, [0, 0, 0, 0])
-            for i in range(4):
-                agg[i] += int(cell[i])
-        tools.update(getattr(sess, "tool_counts", {}))
+_SPEND_COLORS = {"codex": "ice", "agy": "mint", "reclaude": "iris", "opclaude": "gold"}
 
-    cells = [merged.get(slot, [0, 0, 0, 0]) for slot in slots]
-    out_series = [c[0] for c in cells]
-    part_totals = [sum(c[i] for c in cells) for i in range(4)]
-    total_burn = sum(part_totals)
-    tps_series = [v / step for v in out_series]
-    peak = max(tps_series) if tps_series else 0
-    avg = sum(tps_series[-12:]) / 12 if tps_series else 0
-    current = 0.0
-    for x in sessions:
-        if getattr(x, "running", False):
-            value, _stale = display_tps(x, now)
-            if value:
-                current += value
-    last_bucket = tps_series[-2] if len(tps_series) > 1 else 0
 
-    def row(content: Line) -> None:
-        body.append(panel_row(content, width))
+def _segments(line, items, width, scale):
+    """Allocate bar cells at cumulative boundaries to avoid rounding inflation."""
+    used, total = 0, 0
+    for amount, style in items:
+        total += amount or 0
+        stop = min(width, round(width * total / scale)) if scale else 0
+        if stop > used:
+            line.add(G.block * (stop - used), style)
+            used = stop
+    if not used and total and width:
+        line.add(_glyph("▏", "."), next(style for amount, style in items if amount))
+        used = 1
+    line.add(G.h * (width - used), "grid")
+    return line
 
-    def card_top(title: str, right: str = "") -> None:
-        line = Line().add(G.tl + G.h + " ", "dim")
-        line.add(title.upper(), "title")
-        line.add(" ", "")
-        right_txt = (" " + right + " ") if right else ""
-        fill = card_w - 6 - dwidth(title.upper()) - dwidth(right_txt)
-        line.add(G.h * max(2, fill), "dim")
-        if right_txt:
-            line.add(right_txt, "dim")
-        line.add(G.h + G.tr, "dim")
-        row(line)
 
-    def card_bottom() -> None:
-        row(Line().add(G.bl + G.h * (card_w - 2) + G.br, "dim"))
-        body.append(Line())
+def _summary_tiles(today, yesterday, period, peak, days, n, width):
+    """Use the same positions for labels, primary values and secondary figures."""
+    dated = [(today, _ui("今日", "Today"), "ice"), (yesterday, _ui("昨日", "Yesterday"), "mint")]
+    tiles = [(f"{label}  {item.date:%m/%d}", _cash(item),
+              (f"{item.requests:,} " + _ui("次请求", "requests") if item.requests else _ui("无请求明细", "No request data")),
+              color) for item, label, color in dated]
+    if n > 1:
+        tiles.append((_ui(f"近 {n} 天", f"Last {n}d"), _cash(period),
+                      _ui(f"{days} 天有记录", f"{days} active days"), "iris"))
+    if peak and n > 1 and width >= 82:
+        tiles.append((_ui("单日最高", "Peak day"), _cash(peak), peak.date.strftime("%Y/%m/%d"), "gold"))
+    if width >= 105:
+        tiles.append((_ui("总用量", "Tokens"), num(period.tokens),
+                      _ui("缓存命中 ", "Hit ") + _percent(period.cached, period.input), "ice"))
+    if width < 56:
+        lines = []
+        for label, value, _, color in tiles:
+            line = Line().add(G.gutter + " " + label, color)
+            lines.append(line.pad(width - dwidth(value)).add(value, color))
+        return lines
+    lines = [Line() for _ in range(3)]
+    for i, (label, value, note, color) in enumerate(tiles):
+        left = i * (width + 2) // len(tiles)
+        size = (i + 1) * (width + 2) // len(tiles) - left - 2
+        for line, text, style in zip(lines, (label, value, note), ("tile_label", "tile_" + color, "tile_hint")):
+            line.pad(left).add(G.gutter, color).add(" " + clipw(text, size - 2), style)
+            line.pad(left + size, "tile_hint")
+    return lines
 
-    def card_line(content: Line) -> None:
-        line = Line().add(G.v + " ", "dim")
-        content = content.fit(inner)
-        line.spans.extend(content.spans)
-        line.add(" " * max(0, inner - content.width()), "")
-        line.add(" " + G.v, "dim")
-        row(line)
 
-    def blank() -> None:
-        card_line(Line())
+def _day_list(days, selected, width, scale, offset, count):
+    """Newest first. The full period shares a single dollar scale, including on page changes."""
+    page = f"{offset + 1}-{offset + len(days)} / {count}" if count > len(days) else _ui("美元估算", "est. USD")
+    result = [_section(_ui("每日开销", "Daily spend"), width, page)]
+    price_w = max(12, max(dwidth(_cash(day)) for day in days) + 1)
+    spend_x = 14 if width >= 52 else 10
+    info_w = 21 if width >= 73 else (11 if width >= 57 else 0)
+    bar_w = max(1, width - spend_x - price_w - info_w - 3)
+    head = Line().add("  " + _ui("日期", "Date"), "muted")
+    head.pad(spend_x + price_w - 3).add("USD", "muted")
+    archived_op = any("opclaude" in day.providers for day in days)
+    if bar_w >= (34 if archived_op else 25):
+        head.add("   ")
+        labels = [("codex", "Codex"), ("agy", "Agy"), ("reclaude", "ReClaude")]
+        if archived_op:
+            labels.append(("opclaude", "OpClaude"))
+        for key, label in labels:
+            head.add(G.dot, _SPEND_COLORS[key]).add(label + " ", "muted")
+    if info_w:
+        head.pad(width - info_w)
+        if info_w > 11:
+            fit_cell(head, _ui("请求", "Req"), 10, "right", "muted")
+        fit_cell(head, "Tokens", 11, "right", "muted")
+    result.append(head)
+    for day in days:
+        current = day.date == selected.date
+        style = "cursor" if current else "num"
+        date = day.date.strftime("%m/%d")
+        line = Line().add((_glyph("▸ ", "> ") if current else "  ") + date + " ", style)
+        if spend_x >= 14:
+            day_name = _ui("周" + "一二三四五六日"[day.date.weekday()], day.date.strftime("%a"))
+            line.add(day_name, "ice" if current else "muted")
+        line.pad(spend_x)
+        fit_cell(line, _cash(day), price_w, "right", "ice" if current else "num")
+        line.add("   ")
+        items = [(day.providers[k].usd, _SPEND_COLORS.get(k, "gold"))
+                 for k in sorted(day.providers, key=lambda k: PROVIDER_ORDER.index(k) if k in PROVIDER_ORDER else 99)]
+        _segments(line, items, bar_w, scale)
+        if info_w > 11:
+            fit_cell(line, f"{day.requests:,}" if day.requests else "-", 10, "right", "muted")
+        if info_w:
+            fit_cell(line, num(day.tokens) if day.tokens else "-", 11, "right", "num")
+        result.append(line)
+    return result
 
-    def kpi(pairs: list[tuple[str, str, str]]) -> None:
-        line = Line().add(" ")
-        for i, (label, value, style) in enumerate(pairs):
-            if i:
-                line.add("   ", "")
-                line.add(G.v, "dim")
-                line.add("  ", "")
-            line.add(f"{label} ", "dim")
-            line.add(value, style)
-        card_line(line)
 
-    def chart(values: list[float], height: int, fill: str, edge: str, fmt, start_ts: float) -> None:
-        gutter = 7
-        chart_w = max(12, inner - gutter - 3)
-        n = len(values)
-        if n >= chart_w:
-            bucket = n / chart_w
-            cols = [
-                max(values[int(i * bucket) : max(int((i + 1) * bucket), int(i * bucket) + 1)] or [0])
-                for i in range(chart_w)
-            ]
-        else:
-            cols = [values[min(n - 1, int(i * n / chart_w))] for i in range(chart_w)]
-        top = max(cols) or 1.0
-        ramp = "▁▂▃▄▅▆▇█"
-        for r in range(height):
-            content = Line().add(" ")
-            if r == 0:
-                content.add(fmt(top).rjust(gutter), "dim")
-            elif r == height - 1:
-                content.add("0".rjust(gutter), "dim")
-            else:
-                content.add(" " * gutter, "")
-            content.add((G.lt if r == 0 else (G.bl if r == height - 1 else G.v)) + " ", "dim")
-            below = height - 1 - r
-            for value in cols:
-                fill_units = (value / top) * height
-                if fill_units >= below + 1:
-                    content.add(G.block, fill)
-                elif fill_units > below:
-                    idx = max(1, min(7, int(round((fill_units - below) * 7))))
-                    content.add(ramp[idx], edge)
-                else:
-                    content.add(" ", "")
-            card_line(content)
-        chart_x = gutter + 3
-        card_line(Line().add(" " + " " * gutter + G.h * (chart_w + 2), "dim"))
-        long_span = (now - start_ts) >= 24 * 3600
-        start_lbl = clock(start_ts, "%m-%d %H:%M") if long_span else clock(start_ts, "%H:%M")
-        end_lbl = clock(now, "%m-%d %H:%M") if long_span else clock(now, "%H:%M")
-        mid = clock(start_ts + (now - start_ts) / 2, "%m-%d %H:%M" if long_span else "%H:%M")
-        ticks = Line().add(" " + " " * gutter)
-        ticks.add(start_lbl, "dim")
-        mid_col = chart_x + max(0, (chart_w - dwidth(mid)) // 2)
-        if ticks.width() < mid_col:
-            ticks.pad(mid_col)
-            ticks.add(mid, "dim")
-        end_col = chart_x + max(0, chart_w - dwidth(end_lbl))
-        if ticks.width() < end_col:
-            ticks.pad(end_col)
-            ticks.add(end_lbl, "dim")
-        card_line(ticks)
+def _day_focus(day, width):
+    result = [_section(_ui("当日明细", "Day detail"), width, day.date.isoformat(), "mint")]
+    line = Line().add("  " + _cash(day), "mint")
+    if day.tokens:
+        note = f"{day.agents} agents   {num(day.tokens)} tokens"
+        if line.width() + len(note) + 2 <= width:
+            line.pad(width - len(note)).add(note, "num")
+    result.append(line)
+    if not day.tokens:
+        return result + [Line().add("  " + _ui("此日没有用量记录", "No recorded usage"), "muted")]
+    for key in (*PROVIDER_ORDER, *(("opclaude",) if "opclaude" in day.providers else ())):
+        item = day.providers.get(key)
+        value = _cash(item) if item else "-"
+        color = _SPEND_COLORS[key]
+        line = Line()
+        fit_cell(line, "  " + {"codex":"Codex", "agy":"Antigravity", "reclaude":"ReClaude",
+                               "opclaude":"OpClaude"}[key], 15, style=color)
+        bar_w = max(1, width - 15 - 14 - (8 if width >= 46 else 0))
+        _segments(line, [(item.usd if item else None, color)], bar_w, day.usd)
+        if width >= 46:
+            share = _percent(item.usd, day.usd) if item and item.usd is not None else "-"
+            fit_cell(line, share, 8, "right", "muted")
+        fit_cell(line, value, 14, "right", "num")
+        result.append(line)
+    info = ""
+    if day.partial:
+        info = _ui(f"  {num(day.unpriced_tokens)} tokens 未计价",
+                   f"  {num(day.unpriced_tokens)} tokens unpriced")
+    result.append(Line().add(info, "gold"))
+    for label, value, style in (
+            (_ui("输入 / 输出", "In / out"), f"{num(day.input)} / {num(day.output)}", "num"),
+            (_ui("缓存命中率", "Cache hit"), _percent(day.cached, day.input), "mint"),
+            (_ui("首笔 / 末笔", "First / last"), f"{clock(day.earliest_ts, '%H:%M')} / {clock(day.latest_ts, '%H:%M')}", "muted")):
+        result.append(Line().add("  " + label, "muted").pad(width - len(value)).add(value, style))
+    return result
 
-    def chart_layers(cum_layers: list[list[float]], height: int, colors: list[str], fmt, start_ts: float) -> None:
-        gutter = 7
-        chart_w = max(12, inner - gutter - 3)
-        n = len(cum_layers[0])
-        idx = [
-            min(n - 1, int(i * n / chart_w)) if n < chart_w else min(n - 1, int(i * (n / chart_w)))
-            for i in range(chart_w)
-        ]
-        cols = [[layer[i] for i in idx] for layer in cum_layers]
-        total = cols[-1]
-        top = max(total) or 1.0
-        ramp = "▁▂▃▄▅▆▇█"
 
-        def layer_at(value: float, col: int) -> int:
-            for li in range(len(cols)):
-                if value <= cols[li][col] + 1e-9:
-                    return li
-            return len(cols) - 1
-
-        for r in range(height):
-            content = Line().add(" ")
-            if r == 0:
-                content.add(fmt(top).rjust(gutter), "dim")
-            elif r == height - 1:
-                content.add("0".rjust(gutter), "dim")
-            else:
-                content.add(" " * gutter, "")
-            content.add((G.lt if r == 0 else (G.bl if r == height - 1 else G.v)) + " ", "dim")
-            below = height - 1 - r
-            for c in range(chart_w):
-                fill_units = total[c] / top * height
-                if fill_units <= below:
-                    content.add(" ", "")
-                elif fill_units < below + 1:
-                    value = (below + 0.5) / height * top
-                    idxc = max(1, min(7, int(round((fill_units - below) * 7))))
-                    content.add(ramp[idxc], colors[layer_at(value, c)])
-                else:
-                    value = (below + 0.5) / height * top
-                    content.add(G.block, colors[layer_at(value, c)])
-            card_line(content)
-        chart_x = gutter + 3
-        card_line(Line().add(" " + " " * gutter + G.h * (chart_w + 2), "dim"))
-        long_span = (now - start_ts) >= 24 * 3600
-        start_lbl = clock(start_ts, "%m-%d %H:%M") if long_span else clock(start_ts, "%H:%M")
-        end_lbl = clock(now, "%m-%d %H:%M") if long_span else clock(now, "%H:%M")
-        mid = clock(start_ts + (now - start_ts) / 2, "%m-%d %H:%M" if long_span else "%H:%M")
-        ticks = Line().add(" " + " " * gutter)
-        ticks.add(start_lbl, "dim")
-        mid_col = chart_x + max(0, (chart_w - dwidth(mid)) // 2)
-        if ticks.width() < mid_col:
-            ticks.pad(mid_col)
-            ticks.add(mid, "dim")
-        end_col = chart_x + max(0, chart_w - dwidth(end_lbl))
-        if ticks.width() < end_col:
-            ticks.pad(end_col)
-            ticks.add(end_lbl, "dim")
-        card_line(ticks)
-
-    # ---------------------------------------------------------------- summary
-    running = sum(1 for x in sessions if getattr(x, "running", False))
-    card_top("overview", clock(now, "%H:%M:%S"))
-    by_provider = Counter(getattr(x, "provider", "codex") for x in sessions)
-    chips = Line().add(" ")
-    chips.add(f"{len(sessions)} agents", "title")
-    chips.add("   ", "")
-    for provider in PROVIDER_ORDER:
-        count = by_provider.get(provider)
-        if not count:
+def _hourly_grid(m, days, now, provider="", sessions=None):
+    """Local wall-clock hours. Merge repeated DST hours, leave skipped hours blank."""
+    grid = {d.date: [0] * 24 for d in days}
+    cache = getattr(m, "_frame_cache", None) if sessions is None else None
+    cache_key = ("hours", tuple(grid), now // 300, provider)
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
+    sources = m.sessions.values() if sessions is None else sessions
+    live = {f"{s.provider}:{s.id or s.path}": s for s in sources}
+    saved = m.history.sessions
+    begin = datetime.combine(min(grid), datetime.min.time()).timestamp() - 3600
+    finish = datetime.combine(max(grid) + timedelta(days=1), datetime.min.time()).timestamp()
+    for key in (live.keys() | saved.keys()) if sessions is None else live:
+        if provider and not key.startswith(provider + ":"):
             continue
-        tag = PROVIDER_TAG.get(provider, (provider, ""))[0]
-        chips.add(f"{G.dot} {tag} {count}   ", PROVIDER_TAG.get(provider, ("", "accent"))[1])
-    card_line(chips)
-    kpi(
-        [
-            ("running", f"{running}", "ok" if running else "dim"),
-            ("6h tokens", num(total_burn), "num"),
-            ("cache", f"{part_totals[1] * 100 / (total_burn or 1):.1f}%", "ok"),
-            ("read new", num(part_totals[2]), "ok"),
-            ("write", num(part_totals[3]), "warn"),
-            ("out", num(part_totals[0]), "num"),
-        ]
-    )
-    card_bottom()
-    # ---------------------------------------------------------------- providers
-    per: dict[str, dict] = {}
-    for sess in sessions:
-        prov = getattr(sess, "provider", "codex")
-        slot = per.setdefault(
-            prov, {"n": 0, "run": 0, "out": 0, "prompt": 0, "cached": 0, "tools": 0, "tps": 0.0}
-        )
-        slot["n"] += 1
-        slot["run"] += 1 if getattr(sess, "running", False) else 0
-        if getattr(sess, "running", False):
-            value, _stale = display_tps(sess, now)
-            if value:
-                slot["tps"] += value
-        slot["out"] += (sess.totals or {}).get("output_tokens", 0)
-        slot["prompt"] += getattr(sess, "prompt_tokens", 0) or 0
-        slot["cached"] += getattr(sess, "cached_tokens", 0) or 0
-        slot["tools"] += sum(getattr(sess, "tool_counts", Counter()).values())
-    card_top("by provider", "loaded sessions")
-    head = Line().add(" ")
-    head.add(pad("provider", 16), "dim")
-    head.add("agents".rjust(8), "dim")
-    head.add("run".rjust(5), "dim")
-    head.add("tok/s".rjust(9), "dim")
-    head.add("out".rjust(10), "dim")
-    head.add("cache".rjust(8), "dim")
-    head.add("tools".rjust(8), "dim")
-    card_line(head)
-    order = {p: i for i, p in enumerate(PROVIDER_ORDER)}
-    for prov in sorted(per, key=lambda x: order.get(x, 99)):
-        slot = per[prov]
-        _, style = PROVIDER_TAG.get(prov, ("cx", "p_codex"))
-        content = Line().add(" ")
-        content.add(pad(PROVIDER_LABEL.get(prov, prov), 16), style)
-        content.add(f"{slot['n']:>8}", "num")
-        content.add(f"{slot['run']:>5}", "ok" if slot["run"] else "dim")
-        content.add(f"{slot['tps']:>9.1f}", "accent" if slot["tps"] else "dim")
-        content.add(f"{num(slot['out']):>10}", "num")
-        pct = 100.0 * slot["cached"] / slot["prompt"] if slot["prompt"] else None
-        content.add(f"{(f'{pct:.0f}%' if pct is not None else '-'):>8}", "ok" if pct and pct >= 80 else "dim")
-        content.add(f"{slot['tools']:>8}", "dim")
-        card_line(content)
-    card_bottom()
+        sess = live.get(key)
+        slots = sess.buckets if sess and sess.history_complete else (saved.get(key, {}).get("hourly") or {})
+        for stamp, values in slots.items():
+            try:
+                stamp = int(stamp)
+            except (ValueError, TypeError):
+                continue
+            if not begin <= stamp < finish or stamp > now:
+                continue
+            local = datetime.fromtimestamp(stamp)
+            if local.date() in grid:
+                grid[local.date()][local.hour] += sum(values) if isinstance(values, list) else values
+    if cache is not None:
+        cache[cache_key] = grid
+    return grid
 
 
-    # ---------------------------------------------------------------- throughput
-    card_top("throughput", f"6h {G.dot} 5m buckets")
-    chart(tps_series, 5, "accent", "edge_cyan", lambda v: f"{v:.0f}", slots[0])
-    kpi(
-        [
-            ("now", f"{current:.1f} tok/s", "accent"),
-            ("last 5m", f"{last_bucket:.1f}", "num"),
-            ("avg/1h", f"{avg:.1f}", "num"),
-            ("peak", f"{peak:.1f}", "ok"),
-        ]
-    )
-    card_bottom()
+def _heatmap(days, grid, selected, now, width):
+    max_value = max(max(v) for v in grid.values())
+    result = [_section(_ui("活跃时段", "Activity"), width, _ui("每小时 Token 用量", "Tokens per hour"), "iris")]
+    step = min(5, (width - 9) // 24)
+    tick = 3 if step >= 2 else 4
+    ticks = Line().pad(9)
+    for x in range(0, 24, tick):
+        ticks.add(f"{x:02d}".ljust(step * tick), "muted")
+    result.append(ticks)
+    local = datetime.fromtimestamp(now)
+    for day in days:
+        line = Line().add("  " + day.date.strftime("%m/%d") + "  ", "ice" if day.date == selected.date else "muted")
+        for hour, value in enumerate(grid[day.date]):
+            intensity = math.sqrt(value / max_value) if value and max_value else 0
+            level = max(1, min(5, math.ceil(intensity * 5))) if value else 0
+            future = day.date == local.date() and hour > local.hour
+            glyph = " " if future else (_glyph("·", ".") if not value else _glyph(" ░▒▓██"[level], " .:o#@"[level]))
+            line.add(glyph * max(1, step - 1) + (" " if step > 1 else ""), "heat" + str(level))
+        result.append(line)
+    return result
 
-    # ---------------------------------------------------------------- token burn
-    cum_layers = [[], [], [], []]
-    run = [0, 0, 0, 0]
-    for cell in cells:
-        for i in range(4):
-            run[i] += cell[i]
-        cum_layers[0].append(run[0])
-        cum_layers[1].append(run[0] + run[1])
-        cum_layers[2].append(run[0] + run[1] + run[2])
-        cum_layers[3].append(run[0] + run[1] + run[2] + run[3])
-    card_top("token burn", f"6h cumulative {G.dot} {num(total_burn)}")
-    chart_layers(cum_layers, 4, ["accent", "ok", "warn", "num"], lambda v: num(v), slots[0])
-    kpi(
-        [
-            ("read cache", num(part_totals[1]), "accent"),
-            ("read new", num(part_totals[2]), "ok"),
-            ("write", num(part_totals[3]), "warn"),
-            ("out", num(part_totals[0]), "num"),
-        ]
-    )
-    nr = [0, 0, 0]
-    bounds2 = [[], [], []]
-    for cell in cells:
-        nr[0] += cell[2]
-        nr[1] += cell[3]
-        nr[2] += cell[0]
-        bounds2[0].append(nr[0])
-        bounds2[1].append(nr[0] + nr[1])
-        bounds2[2].append(nr[0] + nr[1] + nr[2])
-    blank()
-    sub = Line().add(" ")
-    sub.add("non-cache", "title")
-    sub.add("  read new ", "dim").add(G.block * 3, "ok")
-    sub.add("  write ", "dim").add(G.block * 3, "warn")
-    sub.add("  out ", "dim").add(G.block * 3, "num")
-    sub.add(f"   {num(nr[0] + nr[1] + nr[2])} tokens, own scale", "dim")
-    card_line(sub)
-    chart_layers(bounds2, 3, ["ok", "warn", "num"], lambda v: num(v), slots[0])
-    card_bottom()
 
-    # ---------------------------------------------------------------- history
-    with m.history_lock:
-        hist = m.history.hourly_series(now, span_hours)
-    span_label = f"{span_hours}h" if span_hours < 48 else f"{span_hours // 24}d"
-    pending = sum(1 for s in sessions if getattr(s, "scan_pos", 1) < getattr(s, "scan_end", 0))
-    hist_totals = [sum(cell) for cell in hist]
-    hist_parts = [sum(cell[i] for cell in hist) for i in range(4)]
-    right = f"{span_label} {G.dot} {num(sum(hist_totals))} tokens"
-    if pending:
-        right += f" {G.dot} scanning {pending}"
-    if getattr(m, "scan_error", ""):
-        right += f" {G.dot} {m.scan_error}"
-    card_top("history", right)
-    chart(hist_totals, 4, "accent", "edge_cyan", lambda v: num(v), now - span_hours * 3600)
-    hist_total = sum(hist_totals) or 1
-    kpi(
-        [
-            ("peak/h", num(max(hist_totals) if hist_totals else 0), "num"),
-            ("cache", f"{hist_parts[1] * 100 / hist_total:.1f}%", "accent"),
-            ("new", num(hist_parts[2]), "ok"),
-            ("write", num(hist_parts[3]), "warn"),
-            ("out", num(hist_parts[0]), "num"),
-        ]
-    )
-    card_bottom()
+def _cost_mix(data, width, label):
+    result = [_section(_ui("费用构成", "Spend mix"), width, label, "gold")]
+    parts = list(zip((_ui("新输入", "New input"), _ui("缓存读取", "Cache read"),
+                      _ui("缓存写入", "Cache write"), _ui("输出", "Output")),
+                     ("ice", "mint", "gold", "iris"),
+                     (max(0, data.input - data.cached - data.write), data.cached, data.write, data.output),
+                     data.parts))
+    result.append(Line())
+    result.append(_segments(Line(), [(p[3], p[1]) for p in parts], width, data.usd))
+    result.append(Line())
+    token_w = 11 if width >= 52 else 0
+    name_w = width - 22 - token_w
+    for name, color, tokens, cost in parts:
+        line = Line().add(G.dot + " ", color)
+        fit_cell(line, name, name_w - 2, style="num")
+        if token_w:
+            fit_cell(line, num(tokens), token_w, "right", "muted")
+        fit_cell(line, _percent(cost, data.usd), 8, "right", color)
+        fit_cell(line, _money(cost) if data.usd is not None else "-", 14, "right", "num")
+        result.append(line)
+    return result
 
-    # ---------------------------------------------------------------- tools
-    with m.history_lock:
-        st_tools = m.history.tool_totals()
-    st_tools.update(tools)
-    total_all = sum(st_tools.values()) or 1
-    card_top("tools", f"all time {G.dot} {total_all} calls")
-    top_tools = st_tools.most_common(10)
-    if top_tools:
-        worst = top_tools[0][1]
-        bar_w = max(12, inner // 3)
-        name_w = 14
-        for i, (name, count) in enumerate(top_tools):
-            content = Line().add(" ")
-            content.add(pad(clipw(name, name_w - 1), name_w), "sub")
-            width_b = max(1, int(round(count / worst * bar_w)))
-            content.add(G.block * width_b, "ok" if i == 0 else "accent")
-            content.add(" " * (bar_w - width_b), "")
-            content.add(f"{count / total_all * 100:6.1f}%", "num")
-            content.add(f"{count:>7}", "dim")
-            card_line(content)
+
+def _models(data, width, label):
+    result = [_section(_ui("模型开销", "Model spend"), width, label)]
+    choices = [(_ui("请求", "Req"), 10, "requests"), (_ui("新输入", "New input"), 12, "new"),
+               (_ui("缓存读取", "Cache read"), 12, "cached"), (_ui("缓存写入", "Write"), 12, "write"),
+               (_ui("输出", "Output"), 11, "output"), (_ui("命中率", "Hit"), 10, "hit")]
+    if width < 109:
+        choices = [c for c in choices if c[2] not in ("new", "write")]
+    if width < 86:
+        choices = [c for c in choices if c[2] in ("requests", "output")]
+    if width < 65:
+        choices = []
+    share_w = 8 if width >= 52 else 0
+    rest = width - 15 - share_w - sum(w for _, w, _ in choices)
+    bar_w = max(0, rest - 36)
+    name_w = rest - bar_w
+    head = Line()
+    fit_cell(head, "  " + _ui("模型", "Model"), name_w, style="muted")
+    if bar_w:
+        head.add(" " * bar_w)
+    for title, w, _ in choices:
+        fit_cell(head, title, w, "right", "muted")
+    if share_w:
+        fit_cell(head, _ui("占比", "Share"), 8, "right", "muted")
+    result.append(head.add("USD".rjust(15), "muted"))
+    models = {}
+    for model, item in data.models.items():
+        # Normalise the same model's CLI name and provider display name.
+        name = price_key(model) if price_key(model).startswith("claude-") else model
+        if name == "unknown" and not item.requests:
+            name = _ui("历史记录无模型明细", "Legacy / no model")
+        models.setdefault(name, DailyCost())._merge(item)
+    order = sorted(models.items(), key=lambda kv: (-(kv[1].usd or 0), kv[0]))
+    for i, (model, item) in enumerate(order):
+        style = ("ice", "mint", "iris", "gold")[i % 4]
+        line = Line().add(G.dot + " ", style)
+        fit_cell(line, model, name_w - 2, style="num")
+        if bar_w:
+            _segments(line, [(item.usd, style)], bar_w, data.usd)
+        fields = {"requests": f"{item.requests:,}" if item.requests else "-",
+                  "new": num(max(0, item.input - item.cached - item.write)), "cached": num(item.cached),
+                  "write": num(item.write), "output": num(item.output), "hit": _percent(item.cached, item.input)}
+        for _, w, key in choices:
+            fit_cell(line, fields[key], w, "right", "muted" if key != "output" else "num")
+        if share_w:
+            fit_cell(line, _percent(item.usd, data.usd) if item.usd is not None else "-", share_w, "right", "muted")
+        fit_cell(line, _cash(item), 15, "right", "gold" if item.partial else "num")
+        result.append(line)
+    return result
+
+
+def spend_body(m, now, width, sessions, span, cursor, drill, provider="", scoped=False):
+    inner = width - 5
+    n = max(1, span // 24)
+    scope = sessions if scoped else None
+    history = daily_costs(m, now, max(n, 2), provider=provider, sessions=scope)
+    days = list(reversed(history[-n:]))
+    selected = days[min(max(0, cursor), n - 1)]
+    offset = min(max(0, cursor), n - 1) // 7 * 7
+    page = days[offset:offset + 7]
+    peak = max((day for day in days if day.usd is not None), key=lambda d: d.usd, default=None)
+    total = sum_daily_costs(days)
+    data = selected if drill else total
+    title = selected.date.isoformat() if drill else _ui(f"近 {n} 天", f"Last {n}d") if n > 1 else _ui("今日", "Today")
+    label = title + "  " + _cash(data)
+    scope_label = _ui("筛选会话", "Filtered") if scoped else PROVIDER_LABEL.get(provider, _ui("全部来源", "All sources"))
+    line = Line()
+    for k in (1, 7, 30, 90):
+        line.add(f"[{k}D]" if n == k else f" {k}D ", "cursor" if n == k else "muted").add(" ")
+    line.add(" " + scope_label, "num")
+    if drill:
+        line.add("  " + selected.date.strftime("%m/%d"), "mint")
+    period = _period_clock(days[-1].date, now, short=inner < 83)
+    if dwidth(period) > inner:
+        period = period.replace(" → ", "→").replace(" -> ", "->").replace("  UTC", " UTC")
+    body = [line]
+    if line.width() + len(period) + 2 <= inner:
+        line.pad(inner - dwidth(period)).add(period, "muted")
     else:
-        card_line(Line().add("  no tool calls recorded yet", "dim"))
-    card_bottom()
+        body.append(Line().add(period, "muted"))
+    warnings = []
+    if m.pending:
+        warnings.append(_ui(f"载入 {m.pending} 个会话", f"Loading {m.pending} sessions"))
+    archives = getattr(m, "archives", None)
+    if archives and archives.remaining and not scoped:
+        warnings.append(_ui(f"补读历史 {archives.total - archives.remaining}/{archives.total}",
+                            f"Indexing archives {archives.total - archives.remaining}/{archives.total}"))
+    if archives and archives.errors and not scoped:
+        warnings.append(_ui(f"{len(archives.errors)} 份历史读取失败", f"{len(archives.errors)} unreadable archives"))
+    if m.scan_error:
+        warnings.append(m.scan_error)
+    if warnings:
+        body.append(Line().add("  ".join(warnings), "gold"))
+    if total.partial or history[-2].partial:
+        warning = Line().add("+? ", "gold").add(_ui("仅含已计价部分", "Priced subtotal only"), "muted")
+        if total.partial:
+            message = _ui(f"区间内 {num(total.unpriced_tokens)} tokens 缺少报价或明细",
+                          f"{num(total.unpriced_tokens)} tokens lack pricing or usage details")
+            if warning.width() + 5 + dwidth(message) <= inner:
+                warning.add("  /  " + message, "muted")
+        body.append(warning)
+    if data.parent_model_usd:
+        branch = Line().add(_ui("含分支估算 ", "Branch estimate "), "muted")
+        branch.add(_money(data.parent_model_usd), "iris")
+        note = _ui("  ·  采用分支发起时的父会话模型", "  /  Based on the parent model at fork time")
+        if branch.width() + dwidth(note) <= inner:
+            branch.add(note, "muted")
+        body.append(branch)
+    elif not (total.partial or history[-2].partial):
+        body.append(Line())
+    body.extend(_summary_tiles(history[-1], history[-2], total, peak, sum(bool(d.tokens) for d in days), n, inner))
+    body.append(Line())
+    body.extend(_paired(lambda w: _day_list(page, selected, w, peak.usd if peak else 0, offset, n),
+                        lambda w: _day_focus(selected, w), inner, 0.60, 111))
+    body.append(Line())
+    grid = _hourly_grid(m, page, now, provider, scope)
+    charts = _paired(lambda w: _heatmap(page, grid, selected, now, w),
+                     lambda w: _cost_mix(data, w, label), inner, 0.60, 111)
+    models = _models(data, inner, label)
+    body.extend([*models, Line(), *charts] if drill else [*charts, Line(), *models])
+    body.append(Line())
+    text = _ui("按本机自然日汇总 · 标准 API 价格估算 · 空白日期无用量记录",
+               "Local calendar days  /  Standard API price estimates  /  - means no recorded usage")
+    body.append(Line().add(text, "muted"))
+    return [panel_row(row, width) for row in body]
 
-    # ---------------------------------------------------------------- agents
-    ranked = sorted(sessions, key=lambda x: x.totals.get("output_tokens", 0), reverse=True)[:12]
-    card_top("agents by output", "loaded history")
-    head = Line().add(" ")
-    head.add(pad("prov", 6), "dim")
-    head.add(pad("agent", 30), "dim")
-    head.add("out".rjust(9), "dim")
-    head.add("cache".rjust(8), "dim")
-    head.add("ctx".rjust(7), "dim")
-    head.add("tools".rjust(7), "dim")
-    card_line(head)
-    for sess in ranked:
-        content = Line().add(" ")
-        prov = getattr(sess, "provider", "codex")
-        _, pstyle = PROVIDER_TAG.get(prov, ("cx", "p_codex"))
-        content.add(pad(PROVIDER_TAG.get(prov, (prov[:2], ""))[0], 6), pstyle)
-        content.add(pad(clipw(sess.name(), 29), 30), "sub" if sess.parent else "title")
-        content.add(f"{num(sess.totals.get('output_tokens')):>9}", "num")
-        pct = sess.cache_pct()
-        content.add(f"{(f'{pct:.0f}%' if pct else '-'):>8}", "ok" if pct and pct >= 80 else "dim")
-        ctx = sess.ctx_pct()
-        content.add(f"{(f'{ctx:.0f}%' if ctx else '-'):>7}", "dim")
-        content.add(f"{sum(getattr(sess, 'tool_counts', Counter()).values()):>7}", "dim")
-        card_line(content)
-    card_bottom()
 
+def activity_body(m: Monitor, now: float, width: int, sessions: list, span_hours: int = 720) -> list[Line]:
+    """History, recent activity and per-session usage with independent time scopes."""
+    inner = width - 5
+    body: list[Line] = []
+    cache = getattr(m, "_frame_cache", {})
+    key = ("activity", now // 300, span_hours)
+    if key not in cache:
+        cache[key] = _stats_snapshot(m, now, list(m.sessions.values()), span_hours)
+    hourly, recent, tools, calls = cache[key]
+    rates = {id(s): safe_tps(s, now) for s in sessions}
+    costs = {id(s): session_cost(s) for s in sessions}
+    missing = {id(s) for s in sessions if cost_incomplete(s)}
+    running = sum(s.running for s in sessions)
+    by_provider = {}
+    for s in sessions:
+        by_provider.setdefault(s.provider, []).append(s)
+
+    def emit(line: Line) -> None:
+        body.append(panel_row(line, width))
+
+    def heading(title, note="", size=inner):
+        return _section(title, size, note, "iris")
+
+    def columns(left, right, threshold, ratio=0.5):
+        """Stack complete sections on small terminals instead of cropping columns."""
+        emit(Line())
+        for line in _paired(left, right, inner, ratio, threshold):
+            emit(line)
+
+    def plot(data, size, start, end, fmt, style):
+        if not any(data):
+            return [Line().add(_ui("这段时间没有用量记录", "No tokens recorded in this period"), "muted")]
+        return _stats_plot(data, size, 4, start, end, fmt, style)
+
+    def price(group):
+        known = [costs[id(s)] for s in group if costs[id(s)] is not None]
+        if not known:
+            return "-"
+        value = sum(known)
+        label = f"${value:,.2f}" if value < 10000 else fmt_usd(value)
+        return label + ("+?" if any(id(s) in missing for s in group) else "")
+
+    def speed(group):
+        values = [rates[id(s)] for s in group if rates[id(s)] is not None]
+        return speed_cell(sum(values) if values else None, any(s.running for s in group))[0]
+
+    def tokens(group, key):
+        return sum((s.totals or {}).get(key) or 0 for s in group)
+
+    def caption(items, size):
+        line = Line()
+        for label, value, style in items:
+            if line.width() + dwidth(label) + dwidth(value) + (4 if line.spans else 1) > size:
+                break
+            if line.spans:
+                line.add("   ")
+            line.add(label + " ", "muted").add(value, style)
+        return line
+
+    note = _ui(f"{running} 运行中  /  {len(sessions)} 个会话", f"{running} running / {len(sessions)} in view")
+    if missing:
+        note += _ui(f"   {len(missing)} 未计价", f"   {len(missing)} unpriced")
+    start = _scope_start(sessions)
+    since = _ui(f"  {clock(start, '%Y/%m/%d')} 起", f" since {clock(start, '%Y-%m-%d')}") if start else ""
+    emit(heading(_ui("会话累计", "Sessions") + since, note))
+    metrics = [
+        ("Lifetime USD", price(sessions), "", "gold" if missing else "iris"),
+        (_ui("输出 tok/s", "Out tok/s"), speed(sessions), "", "ice"),
+        (_ui("输入", "Input"), num(tokens(sessions, "input_tokens")), "", "ice"),
+        (_ui("缓存命中", "Cache hit"), _percent(tokens(sessions, "cached_input_tokens"), tokens(sessions, "input_tokens")), "", "mint"),
+        (_ui("输出", "Output"), num(tokens(sessions, "output_tokens")), "", "gold"),
+    ]
+    if inner < 67:
+        metrics.pop(2)
+    if inner < 52:
+        metrics.pop(2)
+    for line in _overview_tiles(metrics, inner):
+        emit(line)
+
+    # The history includes archived sessions. Only this chart follows the h key.
+    emit(Line())
+    span = f"{span_hours}h" if span_hours < 48 else f"{span_hours // 24}d"
+    volumes = [sum(cell) for cell in hourly]
+    out, cache, fresh, write = map(sum, zip(*hourly))
+    emit(heading(_ui(f"全部来源  /  最近 {span}", f"All sources / rolling {span}"),
+                 f"{num(sum(volumes))} tokens" + _ui("  /  按小时", "   hourly")))
+    pending = m.pending
+    if pending or m.scan_error:
+        emit(Line().add(m.scan_error or _ui(f"正在读取 {pending} 个会话，合计会随之更新",
+                                            f"Scanning {pending} sessions, totals may change"), "gold"))
+    hour = int(now // 3600) * 3600
+    for line in plot(volumes, inner, hour - (span_hours - 1) * 3600, hour, num, "ice"):
+        emit(line)
+    emit(caption([(_ui("缓存命中", "Cache hit"), _percent(cache, cache + fresh + write), "mint"), (_ui("输出", "Out"), num(out), "iris"),
+                  (_ui("新输入", "New"), num(fresh), "num"), (_ui("缓存写入", "Write"), num(write), "gold"), (_ui("缓存读取", "Cache read"), num(cache), "mint"),
+                  (_ui("每小时峰值", "Peak/h"), num(max(volumes)), "ice")], inner))
+
+    def throughput(size):
+        data = [cell[0] / 300 for cell in recent]
+        end = int(now // 300) * 300
+        result = [heading(_ui("输出速度  /  6h", "Output / 6h"), _ui("tok/s  /  每 5 分钟", "tok/s   full 5m intervals"), size)]
+        result.extend(plot(data, size, end - 6 * 3600, end, lambda x: f"{x:.1f}", "iris"))
+        result.append(caption([(_ui("近 5 分钟", "Last 5m"), f"{data[-1]:.1f}", "num"),
+                               (_ui("1h 均值", "Avg 1h"), f"{sum(data[-12:]) / 12:.1f}", "ice"),
+                               (_ui("峰值", "Peak"), f"{max(data):.1f}", "iris")], size))
+        return result
+
+    def mix(size):
+        totals = list(map(sum, zip(*recent)))
+        total = sum(totals)
+        result = [heading(_ui("用量构成  /  6h", "Token mix / 6h"), f"{num(total)} tokens" + _ui("  /  每 5 分钟", "   full 5m intervals"), size)]
+        for index, label, style in ((1, _ui("缓存读取", "Cache read"), "mint"),
+                                    (2, _ui("新输入", "New input"), "ice"),
+                                    (3, _ui("缓存写入", "Cache write"), "gold"),
+                                    (0, _ui("输出", "Output"), "iris")):
+            value = totals[index]
+            bar_w = max(1, size - 30)
+            line = Line().add(pad(label, 13), "muted")
+            _segments(line, [(value, style)], bar_w, total).add(_percent(value, total).rjust(7), style)
+            result.append(line.add(num(value).rjust(10), "num"))
+        for exclude, label, style in ((False, _ui("累计用量", "Cumulative"), "ice"),
+                                      (True, _ui("扣除缓存读取", "Excl. reads"), "iris")):
+            values = []
+            current = 0
+            for cell in recent:
+                current += sum(cell) - (cell[1] if exclude else 0)
+                values.append(current)
+            size_b = max(1, size - 23)
+            # Sample the right edge of each column so the final total is visible.
+            scale = (len(G.spark) - 1) / (current or 1)
+            points = (values[((x + 1) * len(values) - 1) // size_b] for x in range(size_b))
+            chart = "".join(G.spark[round(v * scale)] for v in points)
+            line = Line().add(pad(label, 13), "muted").add(chart, style)
+            result.append(line.add(num(current).rjust(10), "num"))
+        return result
+
+    columns(throughput, mix, 111)
+
+    def table(name, name_style, fields, size):
+        line = Line()
+        fit_cell(line, name, size - sum(w for _, w, _ in fields), style=name_style)
+        for value, col_w, style in fields:
+            fit_cell(line, value, col_w, "right", style)
+        return line
+
+    def table_head(name, fields, size):
+        labels = {"Agents": "会话", "Run": "活跃", "Tok/s": "tok/s", "Output": "输出", "Out": "输出",
+                  "Est. cost": "预估费用", "Hit": "命中率", "Input": "输入", "Tools": "工具", "Ctx": "上下文"}
+        return table(name, "muted", [(_ui(labels[key], key), w, "muted") for key, w in fields], size)
+
+    if sessions:
+        emit(Line())
+        emit(heading(_ui("服务商", "Providers"), _ui("已载入会话", "loaded sessions")))
+        fields = [("Agents", 7), ("Run", 5), ("Tok/s", 8), ("Output", 10), ("Est. cost", 13)]
+        if inner < 55:
+            fields = [("Run", 5), ("Tok/s", 8), ("Est. cost", 12)]
+        if inner >= 68:
+            fields.insert(-1, ("Hit", 9))
+        if inner >= 80:
+            fields.insert(3, ("Input", 11))
+        if inner >= 90:
+            fields.insert(-1, ("Tools", 9))
+        # Use spare horizontal space for an output-share comparison.
+        share_w = inner - 94 if inner >= 119 else 0
+        field_w = inner - share_w
+        total_out = tokens(sessions, "output_tokens")
+        head = table_head(_ui("来源", "Provider"), fields, field_w)
+        if share_w:
+            head.add(_ui("    输出占比", "    Output share"), "muted")
+        emit(head)
+        for prov in sorted(by_provider, key=lambda p: PROVIDER_ORDER.index(p) if p in PROVIDER_ORDER else 99):
+            group = by_provider[prov]
+            values = {
+                "Agents": (str(len(group)), "num"), "Run": (str(sum(s.running for s in group)), "mint"),
+                "Tok/s": (speed(group), "ice"), "Input": (num(tokens(group, "input_tokens")), "num"),
+                "Hit": (_percent(tokens(group, "cached_input_tokens"), tokens(group, "input_tokens")), "mint"),
+                "Output": (num(tokens(group, "output_tokens")), "iris"),
+                "Tools": (num(sum(calls[id(s)] for s in group)), "muted"), "Est. cost": (price(group), "num"),
+            }
+            style = _SPEND_COLORS.get(prov, "ice")
+            line = table(PROVIDER_LABEL.get(prov, prov), style,
+                         [(values[k][0], w, values[k][1]) for k, w in fields], field_w)
+            if share_w:
+                value = tokens(group, "output_tokens")
+                bar_w = share_w - 12
+                _segments(line.add("    "), [(value, style)], bar_w, total_out)
+                line.add(_percent(value, total_out).rjust(8), "num")
+            emit(line)
+
+    def agents(size):
+        result = [heading(_ui("会话输出排名", "Agents by output"), _ui("已载入会话  /  仅自身", "loaded / own usage"), size)]
+        fields = [("Out", 10), ("Hit", 8), ("Est. cost", 13)]
+        if size < 46:
+            fields.pop(1)
+        if size >= 60:
+            fields.insert(-1, ("Ctx", 8))
+        if size >= 70:
+            fields.insert(-1, ("Tools", 8))
+        result.append(table_head(_ui("会话", "Agent"), fields, size))
+        for s in sorted(sessions, key=lambda a: (a.totals or {}).get("output_tokens") or 0, reverse=True)[:12]:
+            hit, ctx = s.cache_pct(), s.ctx_pct()
+            metrics = {"Out": (num((s.totals or {}).get("output_tokens") or 0), "iris"),
+                       "Hit": (f"{hit:.0f}%" if hit is not None else "-", "mint"),
+                       "Ctx": (f"{ctx:.0f}%" if ctx is not None else "-", "muted"),
+                       "Tools": (num(calls[id(s)]), "muted"), "Est. cost": (price([s]), "num")}
+            tag, style = PROVIDER_TAG.get(s.provider, (s.provider[:2], "ice"))
+            name = tag + "  " + " ".join(s.name().split())
+            result.append(table(name, style, [(metrics[k][0], w, metrics[k][1]) for k, w in fields], size))
+        return result
+
+    def tool_bars(size):
+        total = sum(tools.values())
+        result = [heading(_ui("工具调用  /  全部历史", "Tools / all time"), f"{total:,}" + _ui(" 次", " calls"), size)]
+        if not total:
+            return result + [Line().add(_ui("暂无调用记录", "No calls recorded"), "muted")]
+        top = tools.most_common(10)
+        name_w = min(26, size // 3)
+        count_w = max(9, len(f"{top[0][1]:,}") + 1)
+        bar_w = max(1, size - name_w - count_w - 8)
+        for name, count in top:
+            line = Line()
+            fit_cell(line, name, name_w - 1, style="num")
+            line.add(" ")
+            _segments(line, [(count, "ice")], bar_w, top[0][1])
+            line.add(_percent(count, total).rjust(8), "mint")
+            result.append(line.add(f"{count:,}".rjust(count_w), "num"))
+        return result
+
+    if sessions:
+        columns(agents, tool_bars, 111, 0.57)
+    else:
+        emit(Line())
+        for line in tool_bars(inner):
+            emit(line)
     return body
 
 
-def detail_body(m: Monitor, s, now: float, width: int, rows: list) -> list[Line]:
+def _activity_bar(session, now, width, descendants=()):
+    """Show ten minutes of recorded work, with the newest cell on the right."""
+    since = now - 600
+    palette = {
+        "think": (G.t_think, "accent", _ui("思考", "thinking")),
+        "tool": (G.t_exec, "ok", _ui("工具", "tool")),
+        "msg": (G.t_msg, "warn", _ui("消息", "message")),
+        "agent": (G.t_agent, "sub", _ui("子代理", "subagent")),
+    }
+    legend = Line()
+    for symbol, style, label in palette.values():
+        legend.add(f"  {symbol} {label}", style)
+    line = Line().add(pad(_ui("轨迹", "history"), 8), "muted")
+    line.add(clock(since, "%H:%M") + " ", "muted")
+    end = " " + clock(now, "%H:%M")
+    size = width - line.width() - len(end)
+    show_legend = size - legend.width() >= 24
+    if show_legend:
+        size -= legend.width()
+    size = max(1, size)
+    cells = [None] * size
+
+    def paint(s, child=False):
+        for start, finish, kind in s.timeline:
+            if (kind not in palette or not _event_epoch(start) or not _event_epoch(finish)
+                    or finish <= since or start > now or finish < start):
+                continue
+            first = min(size - 1, int((max(start, since) - since) * size / 600))
+            last = min(size - 1, int((min(finish, now) - since) * size / 600))
+            cells[first:last + 1] = ["agent" if child else kind] * (last - first + 1)
+
+    # Keep direct activity readable where multiple branches overlap.
+    for child in descendants:
+        if not child.last_event or child.last_event >= since:
+            paint(child, child=True)
+    paint(session)
+    for kind, run in groupby(cells):
+        symbol, style, _ = palette[kind] if kind else (G.h, "grid", "")
+        line.add(symbol * sum(1 for _ in run), style)
+    line.add(end, "muted")
+    if show_legend:
+        line.spans.extend(legend.spans)
+    return line
+
+
+def detail_body(m: Monitor, s, now: float, width: int, rows: list, family=None,
+                child_limit=CHILD_BATCH) -> list[Line]:
     """Full, scrollable detail view for one agent."""
     body: list[Line] = []
     inner = width - 5
@@ -4181,7 +5775,7 @@ def detail_body(m: Monitor, s, now: float, width: int, rows: list) -> list[Line]
         c.add(f"{icon} ", level).add(label, level)
         if s.running and s.turn_start:
             c.add(f"   turn {short_age(now - s.turn_start)}", "dim")
-        if s.first_ts:
+        if _event_epoch(s.first_ts) is not None:
             c.add(f"   started {clock(s.first_ts, '%m-%d %H:%M')} ({short_age(now - s.first_ts)} ago)", "dim")
     kv("state", with_state)
 
@@ -4217,7 +5811,7 @@ def detail_body(m: Monitor, s, now: float, width: int, rows: list) -> list[Line]
     kv("cwd", with_cwd)
 
     def with_started(c: Line) -> None:
-        if s.first_ts:
+        if _event_epoch(s.first_ts) is not None:
             c.add(clock(s.first_ts, "%Y-%m-%d %H:%M"), "num")
             c.add(f" · {short_age(now - s.first_ts)} old", "dim")
         else:
@@ -4225,7 +5819,7 @@ def detail_body(m: Monitor, s, now: float, width: int, rows: list) -> list[Line]
     kv("started", with_started)
 
     def with_model(c: Line) -> None:
-        c.add(s.model or "-", "num")
+        c.add(display_model(s), "num")
         if s.effort:
             c.add(f" · {s.effort}", "accent")
         if s.ctx_tokens:
@@ -4260,7 +5854,9 @@ def detail_body(m: Monitor, s, now: float, width: int, rows: list) -> list[Line]
                 c.add(f" · cache write {num(getattr(s, 'cache_write_tokens', 0))}", "dim")
             c.add(f" · out {num(tot.get('output_tokens'))}", "num")
     kv("tokens", with_tokens)
-    kv("cost", lambda c: add_cost_line(c, s))
+    kv("own cost", lambda c: add_cost_line(c, s))
+    if family and family.count > 1:
+        kv("tree", lambda c: add_family_line(c, family))
 
     def with_cache(c: Line) -> None:
         pct = s.cache_pct()
@@ -4319,38 +5915,7 @@ def detail_body(m: Monitor, s, now: float, width: int, rows: list) -> list[Line]
             c.add(f" · write {s.bytes_per_s / 1024:.1f} KB/s", "dim")
     kv("speed", with_speed)
 
-    # timeline
-    segs = [seg for seg in s.timeline if seg[1] > now - 600]
-    if segs:
-        cells = [" "] * inner
-        span = 600.0
-        for start_t, end_t, kind in segs:
-            a = max(0, min(inner - 1, int((start_t - (now - span)) / span * inner)))
-            b = max(a, min(inner - 1, int((end_t - (now - span)) / span * inner)))
-            for i in range(a, b + 1):
-                cells[i] = kind
-        strip = Line().add(" ")
-        strip.add(pad("history", 9), "dim")
-        for kind in cells:
-            if kind == "think":
-                strip.add(G.t_think, "accent")
-            elif kind == "tool":
-                strip.add(G.t_exec, "ok")
-            elif kind == "msg":
-                strip.add(G.t_msg, "warn")
-            elif kind == "agent":
-                strip.add(G.t_agent, "sub")
-            else:
-                strip.add(G.h, "dim")
-        row(strip)
-        legend = Line().add(" ")
-        legend.add(pad("", 9), "dim")
-        legend.add(f"{G.t_think} thinking  ", "accent")
-        legend.add(f"{G.t_exec} exec  ", "ok")
-        legend.add(f"{G.t_msg} reply  ", "warn")
-        legend.add(f"{G.t_agent} subagent  ", "sub")
-        legend.add(f"{clock(now - 600, '%H:%M')} -> now", "dim")
-        row(legend)
+    row(_activity_bar(s, now, inner))
 
     if s.last_prompt:
         row(Line().add(" "))
@@ -4367,17 +5932,23 @@ def detail_body(m: Monitor, s, now: float, width: int, rows: list) -> list[Line]
     kids = [c for c in rows if c[1].parent == s.id]
     if kids:
         row(Line().add(" "))
-        row(Line().add(" ").add(f"subagents ({len(kids)})", "dim"))
-        for _, kid, _p in kids:
+        count = min(len(kids), child_limit)
+        title = Line().add(" ").add(_ui("子代理", "Subagents"), "iris").add(f"  {count}/{len(kids)}", "muted")
+        if count < len(kids):
+            title.add("   ] ", "ice").add(_ui("再显示", "more"), "muted")
+        if count > CHILD_BATCH:
+            title.add("   [ ", "ice").add(_ui("收起一批", "fewer"), "muted")
+        row(title)
+        for _, kid, _p in kids[:count]:
             klevel, kicon, klabel = state_cell(kid, now)
-            kt = safe_tps(kid, now)
+            kt, speed_style = speed_cell(safe_tps(kid, now), kid.running)
             content = Line().add("   ")
             content.add(f"{kicon} ", klevel)
             content.add(pad(clip(kid.name(), 22), 23), "sub")
             content.add(pad(clip(klabel, 18), 19), klevel)
             content.add(f"{num((kid.totals or {}).get('output_tokens')):>7}", "num")
             content.add(" out", "dim")
-            content.add(f"{(f'{kt:.1f}' if kt else '-'):>7}", "ok" if kt else "dim")
+            content.add(f"{kt:>7}", speed_style)
             content.add(" t/s", "dim")
             pct = kid.ctx_pct()
             if pct is not None:
@@ -4407,6 +5978,96 @@ def detail_body(m: Monitor, s, now: float, width: int, rows: list) -> list[Line]
     return body
 
 
+def _agent_preview(m, s, family, more, now, width, body_rows, activity):
+    """A bounded preview below the list. The full transcript and metrics live in d."""
+    style = PROVIDER_TAG.get(s.provider, ("cx", "p_codex"))[1]
+    hint = _ui("d 详情", "d details")
+    if width >= 64:
+        kind = _ui("子代理", "subagent") if s.parent else _ui("根会话", "root")
+        hint = kind + "  /  " + hint
+    title = Line().add(G.gutter + " ", "iris").add(" ".join(s.name().split()), style)
+    title_room = width - dwidth(hint) - 9
+    if title.width() + dwidth(model_badge(s)) + 5 <= title_room:
+        title.add("  /  " + model_badge(s), "muted")
+    title.fit(title_room)
+    card = [panel_top(title, hint, width)]
+
+    def row(label):
+        return Line().add(pad(label, 8), "muted")
+
+    if family.count > 1:
+        cost = row(_ui("树合计", "tree"))
+        if width < 80:
+            speed, color = speed_cell(family.tps, family.running)
+            cost.add(family.cost_text(), "gold" if family.partial else "num")
+            cost.add(f"  {speed} tok/s", color)
+        else:
+            add_family_line(cost, family)
+            own = _money(session_cost(s), cost_incomplete(s))
+            note = _ui(f"  /  自身 {own}", f"  /  own {own}")
+            if cost.width() + dwidth(note) <= width - 5:
+                cost.add(note, "muted")
+    else:
+        cost = row(_ui("自身", "own"))
+        add_cost_line(cost, s)
+    card.append(panel_row(cost, width))
+
+    if more:
+        progress = row(_ui("子代理", "agents"))
+        progress.add(_ui(f"已显示 {more.limit}/{more.total}  ", f"{more.limit}/{more.total} shown  "), "ice")
+        _segments(progress, [(more.limit, "mint")], min(32, width // 4), more.total)
+        progress.add(_ui(f"  还剩 {more.total - more.limit} 个", f"  {more.total - more.limit} remaining"), "muted")
+    else:
+        level, icon, label = state_cell(s, now)
+        progress = row(_ui("状态", "state")).add(f"{icon} {label}", level)
+        if s.errors:
+            progress.add(_ui(f"  /  错误 {len(s.errors)}", f"  /  errors {len(s.errors)}"), "bad")
+        fields = [(_ui("步骤", "steps"), s.steps + getattr(s, "bf_steps", 0)),
+                  (_ui("工具", "tools"), s.tools), (_ui("轮次", "turns"), s.turns)]
+        if _event_epoch(s.first_ts) is not None:
+            fields.append((_ui("开始", "started"), clock(s.first_ts, "%m-%d %H:%M")))
+        for name, value in fields:
+            field = f"  /  {name} {value}"
+            if progress.width() + dwidth(field) > width - 5:
+                break
+            progress.add(field, "muted")
+    card.append(panel_row(progress, width))
+    card.append(panel_row(activity, width))
+
+    if body_rows >= 3:
+        where = row(_ui("终端", "where"))
+        pane = m.pane_for(s)
+        if pane:
+            where.add(pane, "ice")
+            if m.processes.get(s.id).get("guess"):
+                where.add(_ui("  按目录匹配", "  matched by cwd"), "gold")
+            if not more:
+                where.add(_ui("  Enter 跳转", "  Enter to jump"), "muted")
+        elif s.running or more:
+            where.add(_ui("未连接终端", "no attached terminal"), "muted")
+        else:
+            where.add(_ui("Enter 恢复", "Enter to resume"), "ice")
+        if s.id:
+            where.add("  /  " + s.id[:8], "muted")
+        if s.cwd:
+            where.add("  /  " + s.cwd, "num")
+        card.append(panel_row(where, width))
+
+    if body_rows >= 4:
+        if s.last_prompt:
+            last = row(_ui("指令", "prompt")).add(clip(s.last_prompt[:2 * width], width - 13), "num")
+        elif s.events:
+            stamp, _, message = s.events[-1]
+            last = row(_ui("最近", "latest")).add(clock(stamp) + "  ", "muted").add(clip(message, width - 23), "num")
+        else:
+            last = row(_ui("模型", "model")).add(display_model(s), "num")
+            if s.effort:
+                last.add("  /  " + s.effort, "ice")
+        card.append(panel_row(last, width))
+    card.append(panel_bottom(width))
+    return card
+
+
 def render(
     m: Monitor,
     now: float,
@@ -4430,39 +6091,55 @@ def render(
     prov_filter: str = "",
     filter_text: str = "",
     focus_name: str = "",
-) -> tuple[list[Line], int]:
-    width = max(60, width)
+    summary_rows: list | None = None,
+    day_cursor: int = 0,
+    day_drill: bool = False,
+    activity: bool = False,
+    *,
+    shown: list | None = None,
+    child_limits: dict[str, int] | None = None,
+    list_scroll: int | None = None,
+) -> tuple[list[Line], int, int]:
+    if width < 40 or height < 10:
+        return [Line().add("Resize to at least 40x10", "warn").fit(max(0, width - 1))], 0, 0
     out: list[Line] = []
     rows = rows or []
-    shown = visible_rows(rows, expand_all, expand_ids)
-    counts = child_counts(rows)
+    if shown is None:
+        shown = visible_rows(rows, expand_all, expand_ids, child_limits)
     if stats:
-        all_sessions = list(m.sessions.values())
-        stat_n = len([x for x in all_sessions if getattr(x, "buckets", None) or getattr(x, "scan_buckets", None)])
-        body = stats_body(m, now, width, all_sessions, stats_span)
+        all_sessions = [s for _, s, _ in (rows if summary_rows is None else summary_rows)]
+        if activity:
+            body = activity_body(m, now, width, all_sessions, stats_span)
+        else:
+            body = spend_body(m, now, width, all_sessions, stats_span, day_cursor, day_drill,
+                              prov_filter, bool(filter_text or focus_name))
         view = max(3, height - 4)
         top = max(0, min(stats_scroll, max(0, len(body) - view)))
-        out = [
-            panel_top(
-                Line().add("STATS", "title"),
-                f"{HOST} · {datetime.fromtimestamp(now).strftime('%m-%d %H:%M')} · {stat_n} agents",
-                width,
-            )
-        ]
+        status = (f"{top+1}-{min(top+view, len(body))}/{len(body)}  " if len(body) > view else "")
+        status += f"{clock(now)}" + (f"  /  {HOST}" if width >= 70 else "")
+        out = [_dashboard_top(2 if activity else 1, status, width, paused)]
         out.extend(body[top : top + view])
         out.append(panel_bottom(width))
-        foot = Line().add(" ")
-        for i, (key, what) in enumerate((("s/esc", "back"), ("h", "span"), ("j/k", "scroll"), ("q", "quit"))):
-            if i:
-                foot.add("  ·  ", "dim")
-            foot.add(key, "accent").add(f" {what}", "dim")
-        out.append(foot.fit(width - 1))
+        actions = [("s", _ui("返回", "back")), ("h", _ui("周期", "range"))]
+        if not activity:
+            actions += [(_glyph("↑↓", "Up/Dn"), _ui("选日", "day")),
+                        ("Enter", _ui("区间汇总", "period") if day_drill else _ui("按日分析", "drill")),
+                        ("[ ]", _ui("翻周", "week"))]
+        actions += [("Tab", _ui("费用", "spend") if activity else _ui("活动", "activity")),
+                    ("j/k", _ui("滚动", "scroll")), ("PgUp/Dn", _ui("翻页", "page")), ("q", _ui("退出", "quit"))]
+        out.append(_key_legend(actions, width))
         return out, len(shown), top
 
+    totals = subtree_totals(rows, now)
+    current = shown[min(selected, len(shown) - 1)][1] if shown else None
+    more = current if isinstance(current, MoreChildren) else None
+    if more:
+        current = next(s for _, s, _ in rows if row_id(s) == more.parent)
     if detail and shown:
-        s = shown[min(selected, len(shown) - 1)][1]
+        s = current
         _, pstyle = PROVIDER_TAG.get(getattr(s, "provider", "codex"), ("cx", "p_codex"))
-        body = detail_body(m, s, now, width, rows)
+        body = detail_body(m, s, now, width, rows, totals[row_id(s)],
+                           (child_limits or {}).get(row_id(s), CHILD_BATCH))
         view = max(3, height - 4)
         top = max(0, min(detail_scroll, max(0, len(body) - view)))
         first = top + 1
@@ -4476,47 +6153,36 @@ def render(
         ]
         out.extend(body[top : top + view])
         out.append(panel_bottom(width))
-        foot = Line().add(" ")
-        for i, (key, what) in enumerate((("d/esc", "back"), ("j/k", "scroll"), ("g/G", "top/bottom"), ("enter", "jump/resume"), ("q", "quit"))):
-            if i:
-                foot.add("  ·  ", "dim")
-            foot.add(key, "accent").add(f" {what}", "dim")
-        out.append(foot.fit(width - 1))
+        actions = [("d/Esc", _ui("返回", "back")), ("j/k", _ui("滚动", "scroll"))]
+        if sum(kid.parent == s.id for _, kid, _ in rows) > CHILD_BATCH:
+            actions.append(("[ ]", _ui("子代理收起/更多", "fewer/more agents")))
+        actions.extend([("g/G", _ui("首尾", "top/bottom")), ("Enter", _ui("跳转/恢复", "jump/resume")),
+                        ("q", _ui("退出", "quit"))])
+        out.append(_key_legend(actions, width))
         return out, len(shown), top
 
     # Aggregates cover the whole current view (every provider/text filter result),
     # including subagents hidden by a collapsed root or the row budget.
-    view = rows
+    view = rows if summary_rows is None else summary_rows
     running = [s for _, s, _ in view if s.running]
-    total_tps = 0.0
-    for _depth, _s, _prefix in view:
-        value, _stale = display_tps(_s, now)
-        if value:
-            total_tps += value
+    rates = [r for s in running if (r := safe_tps(s, now)) is not None]
+    total_tps = sum(rates)
 
     # ---- header panel -----------------------------------------------------
-    clock_at = frozen_at if (paused and frozen_at) else time.time()
-    stamp = datetime.fromtimestamp(clock_at).strftime("%m-%d %H:%M:%S")
-    tag = "PAUSED " if paused else ""
+    clock_at = frozen_at if (paused and frozen_at) else now
+    stamp = clock(clock_at, "%m/%d %H:%M:%S" if width >= 80 else "%H:%M:%S")
     shown_roots = sum(1 for depth, _s, _p in shown if depth == 0)
-    hidden = max(0, (total_rows or shown_roots) - shown_roots)
-    show_txt = f"show {shown_roots}" + (f"/{total_rows}" if total_rows else "")
-    if hidden:
-        show_txt += f" (+{hidden})"
-    extra = ""
+    status = [f"{shown_roots}/{total_rows or shown_roots}" + _ui(" 根会话", " roots")]
     if prov_filter:
-        extra += f" · {PROVIDER_LABEL.get(prov_filter, prov_filter)}"
+        status.append(PROVIDER_LABEL.get(prov_filter, prov_filter))
     if filter_text:
-        extra += f" · /{filter_text}"
+        status.append(f"/{filter_text}")
     if focus_name:
-        extra += f" · focus {focus_name}"
-    out.append(
-        panel_top(
-            Line().add("AGENTS", "title"),
-            f"{HOST} · {tag}{stamp} · {interval:.1f}s · {show_txt}{extra}",
-            width,
-        )
-    )
+        status.append(_ui("聚焦 ", "focus ") + focus_name)
+    status.append(stamp)
+    if width >= 80:
+        status.extend([f"{interval:.1f}s", HOST])
+    out.append(_dashboard_top(0, "  /  ".join(status), width, paused))
 
     prompt_total = sum(getattr(s, "prompt_tokens", 0) for _, s, _ in view)
     cached_total = sum(getattr(s, "cached_tokens", 0) for _, s, _ in view)
@@ -4524,16 +6190,19 @@ def render(
     for _, s, _ in view:
         mix[getattr(s, "provider", "codex")] = mix.get(getattr(s, "provider", "codex"), 0) + 1
 
-    summary_segs: list = []
-    if paused:
-        summary_segs.append(Line().add(" PAUSED ", "warn"))
-    head = Line()
-    head.add(f"{len(shown):3d} ", "accent").add("agents", "dim")
-    if len(rows) > len(shown):
-        head.add(f" +{len(rows) - len(shown)}", "dim")
-    if getattr(m, "pending", 0) > 0:
-        head.add(f"  loading {m.pending}", "warn")
-    summary_segs.append(head)
+    head = Line().add(f"{len(view)} ", "ice").add(_ui("个会话", "agents"), "muted")
+    if not getattr(m, "catalog_ready", True):
+        head.add(_ui("  扫描中", "  scanning"), "gold")
+    elif getattr(m, "pending", 0) > 0:
+        head.add(_ui(f"  载入中 {m.pending}", f"  loading {m.pending}"), "gold")
+    speed_seg = Line().add(f"{len(running)} ", "mint").add(_ui("运行中", "running"), "muted")
+    rate, style = speed_cell(total_tps or None, running)
+    speed_seg.add(f"  {rate}", "ice" if total_tps else style).add(" tok/s", "muted")
+    if width >= 68:
+        speed_seg.add(_ui(" · 60 秒", " / 60s"), "muted")
+    if len(rates) < len(running):
+        speed_seg.add(f"  {len(running) - len(rates)}", "gold").add(_ui(" 等待采样", " pending"), "muted")
+    summary_segs = [speed_seg, head]
     prov_seg = Line()
     for prov in PROVIDER_ORDER:
         cnt = mix.get(prov, 0)
@@ -4541,41 +6210,65 @@ def render(
             continue
         if prov_seg.width():
             prov_seg.add("  ", "")
-        _, style = PROVIDER_TAG[prov]
-        prov_seg.add("● ", style)
-        prov_seg.add(f"{prov} ", style)
+        prov_seg.add(G.dot + " ", _SPEND_COLORS[prov])
+        prov_seg.add(f"{prov} ", "muted")
         prov_seg.add(f"{cnt}", "num")
     if prov_seg.width():
         summary_segs.append(prov_seg)
-    speed_seg = Line()
-    speed_seg.add(f"{len(running)} ", "ok").add("running", "dim")
-    if total_tps > 0:
-        speed_seg.add(f"  {total_tps:5.1f}", "num").add(" tok/s", "dim")
-    else:
-        speed_seg.add("   -.-", "dim").add(" tok/s", "dim")
-    summary_segs.append(speed_seg)
     if prompt_total:
         cache_pct = 100.0 * cached_total / prompt_total
-        cache_seg = Line()
-        cache_seg.add("cache ", "dim")
+        cache_seg = Line().add(_ui("缓存命中 ", "Cache hit "), "muted")
         cache_seg.add(
             f"{cache_pct:.1f}%",
-            "ok" if cache_pct >= 80 else ("warn" if cache_pct >= 50 else "bad"),
+            "mint" if cache_pct >= 80 else ("gold" if cache_pct >= 50 else "bad"),
         )
         summary_segs.append(cache_seg)
-    total_cost = 0.0
-    priced = 0
-    for _depth, _s, _prefix in view:
-        _value = session_cost(_s)
-        if _value is not None:
-            total_cost += _value
-            priced += 1
-    if priced:
-        cost_seg = Line()
-        cost_seg.add("cost ", "dim")
-        cost_seg.add(f"${total_cost:,.2f}", "num")
-        summary_segs.append(cost_seg)
-    for line_row in pack_segments(summary_segs, width - 5):
+    costs = [session_cost(s) for _, s, _ in view]
+    missing = sum(cost_incomplete(s) for _, s, _ in view)
+    priced = [v for v in costs if v is not None]
+    # The visible trees can predate the activity window. Their lifetime total
+    # must never be presented as the amount spent in the last seven days.
+    sessions = [s for _, s, _ in view]
+    scope = sessions if filter_text or focus_name else None
+    dates = daily_costs(m, now, 7, provider=prov_filter, sessions=scope)
+    start = _scope_start(sessions)
+    lifetime = _money(sum(priced) if priced else None, bool(missing))
+    since = ""
+    if start is not None:
+        since = _ui("  ", " since ") + clock(start, "%Y/%m/%d") + _ui(" 起", "")
+    elif any(s.totals for s in sessions):
+        since = _ui("  起点未知", "  undated")
+    period = f"  {dates[0].date:%m/%d}" + _glyph("–", "-") + f"{dates[-1].date:%m/%d}"
+    cards = [(_ui("今日", "Today"), _cash(dates[-1]), _ui("  00:00 起", "  from 00:00"), "ice"),
+             (_ui("近7天", "7d"), _cash(sum_daily_costs(dates)), period, "mint"),
+             (_ui("会话累计", "Lifetime"), lifetime, since, "iris")]
+    if missing or any(date.partial for date in dates):
+        summary_segs.append(Line().add(_ui("+? 已计价小计", "+? subtotal"), "gold"))
+    cost_rows = _overview_tiles(cards, width - 5)
+    summary_rows_ui = None
+    # Align throughput, the provider mix and cache health with the three
+    # amounts. Narrow panes retain the original wrapping of individual fields.
+    if len(cost_rows) == 1:
+        grouped = [speed_seg, Line(), Line()]
+        for seg in summary_segs[1:]:
+            group = grouped[1] if seg is head or seg is prov_seg else grouped[2]
+            if group.spans:
+                group.add("  ")
+            group.spans.extend(seg.spans)
+        stride = (width - 3) // 3
+        if all(seg.width() + 3 <= stride for seg in grouped):
+            summary = Line()
+            for i, seg in enumerate(grouped):
+                summary.pad(i * (width - 3) // 3 + 1)
+                summary.spans.extend(seg.spans)
+            summary_rows_ui = [summary]
+    if summary_rows_ui is None:
+        summary_rows_ui = pack_segments(summary_segs, width - 5)
+    # Short panes always keep at least the current rate and the selected row.
+    max_info = height - 9
+    if len(cost_rows) >= max_info:
+        cost_rows = []
+    for line_row in (cost_rows + summary_rows_ui)[:max_info]:
         out.append(panel_row(line_row, width))
 
     rl = m.usage()
@@ -4591,88 +6284,114 @@ def render(
     else:
         win_label = f"{win}m"
 
-    def reset_badge(epoch) -> str:
-        return f" ⇢{clock(epoch, '%m-%d %H:%M')}" if epoch else ""
+    accounts, families = [], []
+    # The split depends only on terminal geometry. A change from "flat" to a
+    # long forecast must never push the entire agent table down by two rows.
+    split = round((width - 8) * 0.42) if width >= 168 else None
+    family_width = width - 8 - split if split else width - 5
 
-    quota_segs: list = []
-
-    seg = Line()
-    seg.add(" codex ", "p_codex")
-    if primary:
-        bar, style = meter(used, 8)
-        seg.add(bar, style)
-        seg.add(f" {used:.0f}%/{win_label}", "num")
-        seg.add(reset_badge(primary.get("resets_at")), "dim")
-        credits = (rl.get("credits") or {}).get("balance")
-        if credits:
-            seg.add(f" · {float(credits):,.0f} cr", "dim")
-        if rl.get("plan_type"):
-            seg.add(f" · {rl['plan_type']}", "dim")
-        age = now - (m.usage_ts or 0)
-        reset_from = getattr(m, "usage_reset_from", 0.0)
-        if reset_from:
-            seg.add(f" (reset {clock(reset_from, '%m-%d %H:%M')})", "dim")
-        elif m.usage_ts and age > 3600:
-            seg.add(f" (as of {clock(m.usage_ts, '%m-%d %H:%M')})", "dim")
-        burn = None if reset_from else m.burn(now)
-        if burn and burn[0] > 0.2:
-            rate, pct, _ = burn
-            eta = (100.0 - pct) / rate if rate > 0 else 0
-            seg.add(f"  +{rate:.1f}%/h", "warn")
-            seg.add(f" cap in {eta:.1f}h", "bad" if eta < 12 else "warn")
-        elif burn:
-            seg.add("  flat", "ok")
-    elif m.quota:
-        ts_last, pct = sorted(m.quota.items())[-1]
-        seg.add(f"{pct:.0f}%/wk", "num")
-        seg.add(f" (as of {clock(ts_last, '%m-%d %H:%M')})", "dim")
-    else:
-        seg.add("no data", "dim")
-    quota_segs.append(seg)
+    def quota_label(provider, group=""):
+        name = {"codex": "Codex", "agy": "Agy", "reclaude": "ReClaude"}[provider]
+        line = Line().add(G.dot + " " + name, _SPEND_COLORS[provider])
+        if group:
+            # Even an unfamiliar family name must leave room for both limits.
+            label_room = min(26, family_width - 2 * 7 - 2 - 1)
+            line.add(" " + clipw(group, label_room - 1 - line.width()), "num")
+        return line
 
     agy = m.probe.value
+    groups = (agy or {}).get("groups") or []
+    # Make both model families use the same resolution. Size the labels in
+    # terminal cells and reserve a full three digits for each percentage.
+    labels = [quota_label("agy", group.get("short", "")) for group in groups]
+    account_label = quota_label("reclaude").width()
+    name_width = max([account_label, *(label.width() for label in labels)])
+    room = split - account_label - 1 if split else width - 5 - name_width - 1
+    family_room = family_width - name_width - 1
+    has_pair = any(group.get("weekly") is not None and group.get("5h") is not None for group in groups)
+    slot = (family_room - 2) // 2 if has_pair else family_room
+    reset_width = 14 if G.h != "-" else 15
+    # A compact reset takes seven cells. Keep room for a five-cell track,
+    # usage and a full hourly prediction before showing it.
+    dates_fit = slot >= 5 + 8 + 7 + 17
+    bar_room = slot - 8 - (reset_width if dates_fit else 0)
+    # Size all six tracks together. In a paired slot the reset can give
+    # seven of its cells back to the rate and projected result.
+    if dates_fit:
+        bars = min(16, max(5, bar_room - 10))
+    else:
+        bars = max(6, slot - 8 - 15) if slot >= 24 else 0
+    forecast_room = slot - (7 + (bars + 1 if bars else 0)) - reset_width
+    account_dates = room >= 7 + (bars + 1 if bars else 0) + reset_width + 23
+    seg = Line()
+    if primary:
+        _quota_meter(seg, used, win_label, primary.get("resets_at"), bars, account_dates)
+        credits = (rl.get("credits") or {}).get("balance")
+        if credits is not None:
+            try:
+                _quota_note(seg, f"{float(credits):,.0f} cr", room, sep="  ")
+            except (ValueError, TypeError):
+                pass
+        if rl.get("plan_type") and room - seg.width() >= 22 + dwidth(str(rl["plan_type"])):
+            _quota_note(seg, str(rl["plan_type"]), room, sep="  ")
+        reset_from = getattr(m, "usage_reset_from", 0.0)
+        if reset_from:
+            _quota_note(seg, "reset " + clock(reset_from, "%m-%d %H:%M"), room, sep="  ")
+        else:
+            burn = m.burn(now)
+            _quota_forecast(seg, room, used, primary.get("resets_at"), win / 60,
+                            m.usage_ts, burn[0] if burn else None, now)
+    elif m.quota:
+        ts_last, pct = sorted(m.quota.items())[-1]
+        _quota_meter(seg, pct, "wk", None, bars, False)
+        _quota_note(seg, "as of " + clock(ts_last, "%m-%d %H:%M"), room, sep="  ")
+    else:
+        seg.add(_ui("暂无额度数据", "No quota data"), "muted")
+    accounts.append((quota_label("codex"), seg))
+
     if not agy and m.probe.checked:
+        seg = Line().add(_ui("额度不可用（认证或网络）", "Quota unavailable (auth/network)"), "muted")
+        families.append((quota_label("agy"), seg))
+    for label, group in zip(labels, groups):
         seg = Line()
-        seg.add(" agy ", "p_agy")
-        seg.add("quota n/a (auth/network)", "dim")
-        quota_segs.append(seg)
-    if agy:
-        for group in agy.get("groups") or []:
-            seg = Line()
-            seg.add(" agy ", "p_agy")
-            seg.add(f"{group.get('short', '')} ", "dim")
-            resets = group.get("resets") or {}
-            week = group.get("weekly")
-            five = group.get("5h")
-            if week is not None:
-                bar, style = meter(week, 8)
-                seg.add(bar, style)
-                seg.add(f" {week:.0f}%/wk", "num")
-                seg.add(reset_badge(resets.get("weekly")), "dim")
-            if five is not None:
-                seg.add("  ", "")
-                bar, style = meter(five, 8)
-                seg.add(bar, style)
-                seg.add(f" {five:.0f}%/5h", "num")
-                seg.add(reset_badge(resets.get("5h")), "dim")
-            quota_segs.append(seg)
+        resets = group.get("resets") or {}
+        for window, period, hours in (("weekly", "wk", 168), ("5h", "5h", 5)):
+            percent = group.get(window)
+            if percent is None:
+                continue
+            if window == "5h" and has_pair:
+                seg.pad(slot + 2)
+            end = seg.width() + slot
+            observed = agy.get("observed")
+            rate = group.get("rates", {}).get(window)
+            # The full date used to leave just ten cells for the forecast at
+            # 187 columns. Choose a shorter reset before abbreviating %/h.
+            compact_at = now if (observed or rate is not None) and forecast_room < 20 else None
+            _quota_meter(seg, percent, period, resets.get(window), bars, dates_fit, compact_at=compact_at)
+            _quota_forecast(seg, end, percent, resets.get(window), hours, observed, rate, now,
+                            stale_after=600, prefer_rate=True)
+        families.append((label, seg))
 
     rec = m.rec_probe.value
     if rec:
         seg = Line()
-        seg.add(" reclaude ", "p_reclaude")
-        bar, style = meter(rec["used"], 8)
-        seg.add(bar, style)
-        seg.add(f" {rec['used']:.0f}%/wk", "num")
-        seg.add(reset_badge(rec.get("resets_at")), "dim")
+        _quota_meter(seg, rec["used"], "wk", rec.get("resets_at"), bars, account_dates)
         if rec.get("plan"):
-            seg.add(f" · {rec['plan']}", "dim")
-        quota_segs.append(seg)
+            _quota_note(seg, str(rec["plan"]), room, sep="  ")
+        if rec.get("reset"):
+            _quota_note(seg, "reset", room, sep="  ")
+        else:
+            _quota_forecast(seg, room, rec["used"], rec.get("resets_at"), 168, rec.get("observed"),
+                            rec.get("rates", {}).get("used"), now)
+        accounts.append((quota_label("reclaude"), seg))
 
-    for line_row in pack_segments(quota_segs, width - 5):
-        out.append(panel_row(line_row, width))
+    if height >= 20:
+        quota_budget = min(max(4, height // 7), max(0, height - len(out) - 8))
+        for line_row in _quota_rows(accounts, families, split)[:quota_budget]:
+            out.append(panel_row(line_row, width))
     out.append(panel_bottom(width))
-    out.append(Line())
+    if height >= 28:
+        out.append(Line())
 
     # ---- agent table (single scrolling viewport) --------------------------
     cols = columns(width)
@@ -4688,354 +6407,119 @@ def render(
         if pane:
             return pane
         if name_count.get(s.name(), 0) > 1:
-            if s.first_ts:
+            if _event_epoch(s.first_ts) is not None:
                 return clock(s.first_ts, "%m-%d %H:%M")
             if s.id:
                 return "#" + s.id[:6]
         return ""
 
-    groups: dict[str, list] = {}
-    for i, (depth, s, prefix) in enumerate(shown):
-        groups.setdefault(getattr(s, "provider", "codex"), []).append((i, depth, s, prefix))
-    present = [p for p in PROVIDER_ORDER if p in groups] + [p for p in groups if p not in PROVIDER_ORDER]
-
+    # Keep the on-screen order identical to keyboard navigation. A whole
+    # running tree belongs in LIVE, even if its parent has already finished.
+    sections: dict[str, list] = {}
+    for group in root_groups(rows):
+        root = group[0][1]
+        section = "live" if totals[row_id(root)].running else root.provider
+        sections.setdefault(section, []).extend(group)
     items: list[tuple[str, object]] = []
-    for prov in present:
-        items.append(("hdr", prov))
-        for entry in groups[prov]:
-            items.append(("row", entry))
+    previous = None
+    for i, (depth, s, prefix) in enumerate(shown):
+        if depth == 0:
+            section = "live" if totals[row_id(s)].running else s.provider
+            if section != previous:
+                items.append(("hdr", section))
+                previous = section
+        items.append(("row", (i, depth, s, prefix)))
 
-    header_extra = max(0, len(out) - 7)
-    table_h = max(5, height - 29 - header_extra)
-    sel_pos = 0
-    for pos, (kind, payload) in enumerate(items):
-        if kind == "row" and payload[0] == selected:
-            sel_pos = pos
-            break
-    scroll = 0
+    # Reserve space for a useful preview only when the terminal can afford it.
+    # A fixed footer and selection highlight must survive a resize or scroll.
+    if len(out) > height - 5:
+        out = table_header(cols, width)
+    available = max(1, height - len(out) - 2)
+    # Keep the preview height independent of the selected session's history.
+    # Leave compact panes entirely to the list and the d shortcut.
+    preview_rows = min(4, available // 6) if available >= 12 else 0
+    # Reuse the previous gap for the activity bar. Short panes get the bar
+    # alone, leaving the selected row and keyboard hints visible.
+    reserve = preview_rows + 3 if preview_rows else int(available >= 6 and bool(shown))
+    table_h = available - reserve
+    sel_pos = next((i for i, (kind, entry) in enumerate(items)
+                    if kind == "row" and entry[0] == selected), 0)
+    scroll = list_view_top(sel_pos, table_h, len(items), list_scroll)
+    status = ""
     if len(items) > table_h:
-        scroll = max(0, min(sel_pos - table_h + 1, len(items) - table_h))
-
-    above = sum(1 for kind, _ in items[:scroll] if kind == "row")
-    if above:
-        out.append(Line().add(f"   ↑ {above} above", "dim"))
+        above = sum(1 for kind, _ in items[:scroll] if kind == "row")
+        below = sum(1 for kind, _ in items[scroll + table_h:] if kind == "row")
+        status = f"  {above + 1}-{len(shown) - below}/{len(shown)}" + _ui(" 行  ", " rows  ")
+    legend = _ui("  ▸ 整棵树合计   ▾ 仅自身  ", "  > tree totals   v own usage  ")
+    counts = _ui(" +N 子代理   ▶N 运行中  ", " +N sub   >N live sub  ")
+    if width >= dwidth(legend + counts + status) + 8:
+        legend += counts
+    if width < dwidth(legend + status) + 8 or not any(t.count > 1 for t in totals.values()):
+        legend = ""
+    out[-1] = (Line().add(legend, "muted")
+               .add(G.h * max(0, width - dwidth(legend + status) - 1), "grid").add(status, "ice"))
 
     for kind, payload in items[scroll : scroll + table_h]:
         if kind == "hdr":
-            out.append(provider_section(payload, groups[payload], width))
+            out.append(provider_section(payload, sections[payload], width))
         else:
             i, depth, s, prefix = payload
-            has_open = expand_all or getattr(s, "id", None) in (expand_ids or set())
-            kids = counts.get(getattr(s, "id", ""), 0) if (depth == 0 and not has_open) else 0
-            line = agent_row(depth, s, prefix, cols, now, row_tag(s) if depth == 0 else "", kids).fit(width - 1)
-            line.pad(width - 1, "sel" if i == selected else "")
+            if isinstance(s, MoreChildren):
+                line = s.line(prefix, width - 1)
+            else:
+                line = agent_row(depth, s, prefix, cols, now, row_tag(s) if not depth else "",
+                                 totals[row_id(s)], is_open(s, expand_all, expand_ids)).fit(width - 1)
+            line.pad(width - 1)
+            if i == selected:
+                line = Line().add(line.text(), "sel")
             out.append(line)
 
-    below = sum(1 for kind, _ in items[scroll + table_h :] if kind == "row")
-    if below:
-        out.append(Line().add(f"   ↓ {below} below", "dim"))
-
     if not shown:
-        out.append(Line().add(f"  no agents in the last {fmt_window(m.window / 60)}", "dim"))
-    out.append(Line())
+        if not getattr(m, "catalog_ready", True) and not m.pending:
+            msg = _ui("正在扫描会话目录…", "Scanning session directories...")
+        elif m.pending:
+            msg = _ui(f"正在载入 {m.pending} 个会话…", f"Loading {m.pending} sessions...")
+        elif filter_text or focus_name:
+            msg = _ui("没有匹配的会话  /  按 Esc 清除筛选", "No matching agents  /  Esc clears filters")
+        else:
+            window = fmt_window(m.window / 60)
+            msg = _ui(f"最近 {window} 内没有会话", f"No agents in the last {window}")
+        out.append(Line().add("  " + msg, "muted").fit(width - 1))
 
-    # ---- detail card ------------------------------------------------------
-    if shown:
-        s = shown[min(selected, len(shown) - 1)][1]
-        proc = m.processes.get(s.id)
-        pane = m.pane_for(s)
-        bits = ["root" if not s.parent else "subagent"]
-        if s.origin:
-            bits.append(s.origin)
-        if s.cli:
-            bits.append(f"cli {s.cli}")
-        _, pstyle = PROVIDER_TAG.get(getattr(s, "provider", "codex"), ("cx", "p_codex"))
-        out.append(panel_top(Line().add(s.name(), pstyle), " · ".join(bits), width))
-
-        card: list[Line] = []
-
-        def kv(label: str, build) -> None:
-            content = Line()
-            content.add(pad(label, 8), "dim")
-            build(content)
-            if content.width() > 8:
-                card.append(panel_row(content, width))
-
-        def with_state(c: Line) -> None:
-            level, icon, label = state_cell(s, now)
-            c.add(f"{icon} ", level)
-            c.add(label, level)
-            if s.running and s.turn_start:
-                c.add(f"   turn {short_age(now - s.turn_start)}", "dim")
-            elif s.last_turn.get("tps"):
-                c.add(f"   last turn {s.last_turn['tps']:.1f} tok/s · {num(s.last_turn.get('out'))} out", "dim")
-
-        kv("state", with_state)
-
-        def with_where(c: Line) -> None:
-            if pane:
-                c.add(pane, "accent")
-                if proc.get("tty_path"):
-                    c.add(f" · {proc['tty_path']}", "dim")
-                if proc.get("pid"):
-                    c.add(f" · pid {proc['pid']}", "dim")
-                if proc.get("guess"):
-                    c.add("   enter jumps here · matched by cwd", "warn" if not s.running else "dim")
-                else:
-                    c.add("   enter jumps here", "dim")
-            elif proc.get("tty_path") or proc.get("pid"):
-                c.add(proc.get("tty_path") or "?", "num")
-                if proc.get("pid"):
-                    c.add(f" · pid {proc['pid']}", "dim")
-                c.add("   not in tmux — no jump target", "warn")
-            else:
-                c.add("not attached to a terminal", "dim")
-                if not s.running:
-                    c.add("   enter resumes in a new tmux window", "dim")
-                elif (getattr(s, "origin", "") or "") == "exec":
-                    c.add("   headless codex exec - nothing to attach", "dim")
-                else:
-                    c.add("   (vscode / detached session)", "dim")
-
-        kv("where", with_where)
-
-        if not s.running:
-            def with_resume(c: Line) -> None:
-                cmd = resume_hint(s)
-                if getattr(s, "provider", "codex") != "codex" and s.cwd:
-                    cmd = f"cd {s.cwd} && {cmd}"
-                c.add(clip(cmd, width - 14), "accent")
-
-            kv("resume", with_resume)
-
-        def with_cwd(c: Line) -> None:
-            c.add(clipw(s.cwd or "?", width - 26), "num")
-            if s.id:
-                c.add("  " + s.id[:8], "dim")
-
-        kv("cwd", with_cwd)
-
-        if s.first_ts:
-            def with_started(c: Line) -> None:
-                c.add(clock(s.first_ts, "%m-%d %H:%M"), "num")
-                c.add(f" · {short_age(now - s.first_ts)} old", "dim")
-
-            kv("started", with_started)
-
-        def with_model(c: Line) -> None:
-            c.add(s.model or "-", "num")
-            if s.effort:
-                c.add(f" · {s.effort}", "accent")
-            if s.ctx_tokens:
-                pct = s.ctx_pct()
-                c.add("   ctx ", "dim")
-                if pct is None:
-                    c.add(f"{num(s.ctx_tokens)} (window unknown)", "num")
-                else:
-                    bar, style = meter(pct, 12)
-                    c.add(bar, style)
-                    c.add(f" {num(s.ctx_tokens)}/{num(s.ctx_window)}", "num")
-                    note = getattr(s, "ctx_window_note", None)
-                    if note:
-                        c.add(f" ({note})", "dim")
-                    peak = getattr(s, "peak_ctx", 0)
-                    if peak and s.ctx_window:
-                        c.add(f" · peak {num(peak)}", "dim")
-
-        kv("model", with_model)
-
-        tot = s.totals or {}
-
-        def with_tokens(c: Line) -> None:
-            if getattr(s, "provider", "codex") == "codex":
-                c.add(f"in {num(tot.get('input_tokens'))}", "num")
-                c.add(f" · cached {num(tot.get('cached_input_tokens'))}", "dim")
-                c.add(f" · out {num(tot.get('output_tokens'))}", "num")
-                c.add(f" · reasoning {num(tot.get('reasoning_output_tokens'))}", "dim")
-            else:
-                c.add(f"prompt {num(s.prompt_tokens)}", "num")
-                if getattr(s, "provider", "") != "agy":
-                    c.add(f" · cache read {num(s.cached_tokens)}", "dim")
-                    c.add(f" · cache write {num(s.cache_write_tokens)}", "dim")
-                c.add(f" · out {num((s.totals or {}).get('output_tokens'))}", "num")
-
-        kv("tokens", with_tokens)
-        kv("cost", lambda c: add_cost_line(c, s))
-
-        def with_cache(c: Line) -> None:
-            pct = s.cache_pct()
-            if pct is None:
-                c.add("no cache data yet", "dim")
-                return
-            style = "ok" if pct >= 80 else ("warn" if pct >= 50 else "bad")
-            c.add(f"hit {pct:5.1f}%", style)
-            c.add(f" · prompt {num(s.prompt_tokens)}", "dim")
-            c.add(f" · read {num(s.cached_tokens)}", "num")
-            if getattr(s, "cache_write_tokens", 0):
-                c.add(f" · write {num(s.cache_write_tokens)}", "dim")
-            if s.last_cache_pct is not None:
-                c.add(f" · last step {s.last_cache_pct:.0f}%", "dim")
-            if not getattr(s, "backfill_done", True) and getattr(s, "backfill_end", 0):
-                pct = 100.0 * s.backfill_pos / s.backfill_end
-                c.add(f" · scanning history {pct:.0f}%", "warn")
-
-        kv("cache", with_cache)
-
-        def with_work(c: Line) -> None:
-            c.add(f"step {s.steps + getattr(s, 'bf_steps', 0)}", "num")
-            c.add(f" · exec {s.tools}", "dim")
-            c.add(f" · turns {s.turns}", "dim")
-            if s.last_event:
-                c.add(f" · last event {short_age(now - s.last_event)} ago", "dim")
-            if s.errors:
-                c.add(f" · errors {len(s.errors)}", "bad")
-
-        kv("work", with_work)
-
-        def with_policy(c: Line) -> None:
-            if s.approval or s.sandbox:
-                c.add(s.approval or "default", "num")
-                c.add(" · sandbox ", "dim")
-                c.add(s.sandbox or "default", "num")
-            if s.network is not None:
-                c.add(" · net ", "dim")
-                c.add("on" if s.network else "off", "ok" if s.network else "dim")
-            if s.reviewer:
-                c.add(" · reviewer ", "dim")
-                c.add(s.reviewer, "num")
-
-        kv("policy", with_policy)
-
-        if s.last_prompt:
-            def with_prompt(c: Line) -> None:
-                if s.last_prompt_ts:
-                    c.add(clock(s.last_prompt_ts, "%H:%M") + "  ", "dim")
-                c.add(clip(s.last_prompt, width - 26), "")
-
-            kv("prompt", with_prompt)
-
-        def with_speed(c: Line) -> None:
-            tps, stale = display_tps(s, now)
-            if tps and not stale:
-                c.add(f"{tps:5.1f}", "ok")
-                c.add(" tok/s now", "dim")
-            elif tps:
-                c.add(f"{tps:5.1f}", "dim")
-                c.add(f" tok/s (last, {short_age(now - s.last_tps_ts)} ago - step still running)", "dim")
-            else:
-                c.add("    -", "dim")
-                c.add(" tok/s (waiting)" if s.running else " tok/s (idle)", "dim")
-            if s.step_tps and tps:
-                c.add(f" · step {s.step_tps:.1f}", "dim")
-            if s.last_turn.get("tps"):
-                c.add(f" · last turn {s.last_turn['tps']:.1f}", "dim")
-            if s.bytes_per_s:
-                if s.bytes_per_s:
-                    c.add(f" · write {s.bytes_per_s / 1024:.1f} KB/s", "dim")
-
-        kv("speed", with_speed)
-
-        # timeline strip: last 10 minutes of reasoning / exec / replies
-        segs = [seg for seg in s.timeline if seg[1] > now - 600]
-        if segs:
-            span = 600.0
-            inner = width - 5
-            cells = [" "] * inner
-            for start_t, end_t, kind in segs:
-                a = int((start_t - (now - span)) / span * inner)
-                b = int((end_t - (now - span)) / span * inner)
-                a = max(0, min(inner - 1, a))
-                b = max(a, min(inner - 1, b))
-                for i in range(a, b + 1):
-                    cells[i] = kind
-            strip = Line().add(" ")
-            strip.add(pad("history", 8), "dim")
-            for kind in cells:
-                if kind == "think":
-                    strip.add(G.t_think, "accent")
-                elif kind == "tool":
-                    strip.add(G.t_exec, "ok")
-                elif kind == "msg":
-                    strip.add(G.t_msg, "warn")
-                elif kind == "agent":
-                    strip.add(G.t_agent, "sub")
-                else:
-                    strip.add(G.h, "dim")
-            card.append(panel_row(strip, width))
-            legend = Line().add(" ")
-            legend.add(pad("", 8), "dim")
-            legend.add(f"{G.t_think} thinking  ", "accent")
-            legend.add(f"{G.t_exec} exec  ", "ok")
-            legend.add(f"{G.t_msg} reply  ", "warn")
-            legend.add(f"{G.t_agent} subagent  ", "sub")
-            legend.add(f"{clock(now - 600, '%H:%M')} -> now", "dim")
-            card.append(panel_row(legend, width))
-
-        kids = [c for c in rows if c[1].parent == s.id]
-        if kids:
-            card.append(panel_mid(width, f"subagents ({len(kids)})"))
-            for _, kid, _p in kids[:8]:
-                level, icon, label = state_cell(kid, now)
-                kt = safe_tps(kid, now)
-                content = Line().add(" ")
-                content.add(f"{icon} ", level)
-                content.add(pad(clip(kid.name(), 16), 17), "sub")
-                content.add(pad(clip(label, 18), 19), level)
-                content.add(f"{num((kid.totals or {}).get('output_tokens')):>6}", "num")
-                content.add(" out", "dim")
-                content.add(f"{(f'{kt:.1f}' if kt else '-'):>7}", "ok" if kt else "dim")
-                content.add(" t/s", "dim")
-                pct = kid.ctx_pct()
-                if pct is not None:
-                    bar, style = meter(pct, 8)
-                    content.add("  ")
-                    content.add(bar, style)
-                    content.add(f" {pct:3.0f}%", "dim")
-                card.append(panel_row(content, width))
-
-        if s.events:
-            card.append(panel_mid(width, "recent"))
-            for ts, glyph, text in list(s.events)[-12:]:
-                name = ICON_NAME.get(glyph, "idle")
-                icon = G.icons.get(name, ".")
-                content = Line().add(" ")
-                content.add(clock(ts) + " ", "dim")
-                content.add(f"{icon} ", "ok" if name == "tool" else "accent")
-                content.add(clip(text, width - 18), "dim")
-                card.append(panel_row(content, width))
-
-        room = height - len(out) - 3
-        out.extend(card[: max(0, room)])
-        out.append(panel_bottom(width))
+    if shown and reserve:
+        family = totals[row_id(current)]
+        descendants = ()
+        if family.count > 1 and not is_open(current, expand_all, expand_ids):
+            # Preorder rows contain the entire subtree, including paged children.
+            first = next(i for i, (_, agent, _) in enumerate(rows) if agent is current) + 1
+            descendants = (agent for _, agent, _ in rows[first:first + family.count - 1])
+        activity_line = _activity_bar(current, now, width - 5, descendants)
+        if preview_rows:
+            out.extend(_agent_preview(m, current, family, more, now, width, preview_rows, activity_line))
+        else:
+            out.append(panel_row(activity_line, width))
 
     # ---- footer -----------------------------------------------------------
-    foot = Line().add(" ")
     if flash:
-        foot.add("! ", "bad").add(flash, "warn")
+        foot = Line().add(" ! ", "bad").add(flash, "gold")
+    elif more:
+        foot = _key_legend([(_glyph("Enter/→", "Enter/l"), _ui("再显示", "show more")),
+                            (_glyph("←", "h"), _ui("父会话", "parent")), ("j/k", _ui("移动", "move")),
+                            ("d", _ui("父会话详情", "parent details")), ("Z", _ui("展开全部", "expand all")),
+                            ("s", _ui("统计", "stats")), ("q", _ui("退出", "quit"))], width)
     else:
         pairs = [
-            ("enter", "jump/resume"),
-            ("d", "detail"),
-            ("s", "stats"),
-            ("o", "resume new"),
-            ("j/k", "move"),
-            ("+/-", "show more/less"),
-            ("t", "provider"),
-            ("/", "filter"),
-            ("f", "focus"),
-            ("->/<-", "open/close"),
-            ("p", "procs"),
-            ("r", "refresh"),
-            ("space", "pause"),
-            ("q", "quit"),
+            ("s", _ui("统计", "stats")), ("d", _ui("详情", "detail")), ("+/-", _ui("根会话", "roots")),
+            (_glyph("←/→", "h/l"), _ui("收起/展开", "tree")), ("q", _ui("退出", "quit")),
+            ("z/Z", _ui("当前/全部", "fold/all")),
+            ("j/k", _ui("移动", "move")), ("/", _ui("搜索", "filter")), ("f", _ui("聚焦", "focus")),
+            ("t", _ui("来源", "provider")), ("Enter", _ui("跳转/恢复", "jump/resume")),
+            ("o", _ui("新建", "new")), ("Space", _ui("暂停", "pause")), ("r", _ui("刷新", "refresh")),
         ]
-        for i, (key, what) in enumerate(pairs):
-            if i:
-                foot.add("  ·  ", "dim")
-            foot.add(key, "accent").add(f" {what}", "dim")
+        foot = _key_legend(pairs, width)
     out.append(foot.fit(width - 1))
 
-    return out, len(shown), 0
+    return out, len(shown), scroll
 
 
 # --------------------------------------------------------------------------- text mode
@@ -5239,123 +6723,144 @@ def own_pane() -> str:
 # --------------------------------------------------------------------------- curses app
 
 
-def curses_main(stdscr, m: Monitor, interval: float) -> None:
-    curses.curs_set(0)
-    stdscr.timeout(int(max(0.2, min(2.0, interval)) * 1000))
+def _read_key(stdscr, feed, interval):
+    """Wake for a key immediately, for new data within 80ms, or for the clock."""
+    deadline = time.monotonic() + max(0.2, min(interval, 2.0))
+    while True:
+        now = time.monotonic()
+        remaining = deadline - now
+        if feed is not None:
+            if feed.job is None:
+                remaining = min(remaining, feed.due - now)
+            elif feed.job.done():
+                remaining = 0
+            else:
+                remaining = min(remaining, 0.08)
+        # Always drain available keypresses, even when a poll just completed.
+        stdscr.timeout(max(0, math.ceil(remaining * 1000)))
+        try:
+            return stdscr.get_wch()
+        except curses.error:
+            if feed is None or remaining <= 0 or time.monotonic() >= deadline:
+                return None
+
+
+def curses_main(stdscr, m: Monitor, interval: float, feed=None) -> bool:
+    """Return True to restart after a background update."""
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+    curses.set_escdelay(75)
     attrs = init_attrs()
+    def remember(**values):
+        if feed is None:
+            save_ui_state(**values)
+        else:
+            feed.worker.submit(save_ui_state, **values)
 
     selected = 0
+    list_scroll = 0
+    list_anchor = None
+    live_order = {}
     paused = False
     expand_all = False
     expand_ids: set[str] = set()
+    child_limits: dict[str, int] = {}
     detail = False
     detail_scroll = 0
+    ui_state = load_ui_state()
     stats = False
-    stats_scroll = 0
-    row_limit = int(load_ui_state().get("row_limit", 30) or 30)
+    # Only the tab and range survive a restart. Scroll offsets depend on
+    # terminal dimensions and the selected day is relative to today.
+    activity = ui_state.get("stats_tab") == "activity"
+    stats_scrolls = {False: 0, True: 0}
+    day_cursor = 0
+    day_drill = False
+    row_limit = int(ui_state.get("row_limit", 30) or 30)
     if row_limit not in ROW_STEPS:
         row_limit = min(ROW_STEPS, key=lambda v: abs(v - row_limit))
-    prov_filter = str(load_ui_state().get("prov_filter", "") or "")
-    last_key = 0.0
-    last_key_ch = 0
+    prov_filter = str(ui_state.get("prov_filter", "") or "")
+    search_state = None
     filter_text = ""
     filter_edit = False
     focus_id: str | None = None
     selected_id: str | None = None
     spans = [24, 168, 720, 2160]
-    stats_span = int(load_ui_state().get("stats_span", 168))
+    stats_span = int(ui_state.get("stats_span", 168))
     if stats_span not in spans:
         stats_span = 168
-    last_poll = 0.0
-    last_proc = 0.0
     flash = ""
     flash_until = 0.0
     frozen_at = 0.0
     rows: list = []
     shown: list = []
 
-    if not os.environ.get("AGENT_MONITOR_NO_UPDATE"):
-        threading.Thread(target=update_worker, name="update", daemon=True).start()
-
     while True:
-        now = time.time()
         if _UPDATE_READY:
-            # a new version was fetched in the background: flush state and re-exec
-            try:
-                m._record_history()
-            except Exception:
-                pass
-            try:
-                with open(os.path.join(os.path.dirname(HISTORY_PATH), "update.log"), "a", encoding="utf-8") as fh:
-                    fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} updated to {_UPDATE_READY}, restarting\n")
-            except OSError:
-                pass
-            try:
-                curses.endwin()
-            except Exception:
-                pass
-            os.execv(sys.executable, [sys.executable] + sys.argv)
-        if shown:
-            m.focus_path = shown[min(selected, len(shown) - 1)][1].path
-        if not paused and now - last_poll >= interval:
-            m.poll(now)
-            last_poll = now
-        if now - last_proc > 20:
-            m.processes.refresh()
-            last_proc = now
+            return True
+        now = time.time()
+        if feed is not None and not paused:
+            m = feed.tick()
 
         if filter_edit:
             flash = f"filter: {filter_text}"
             flash_until = now + 5
         height, width = stdscr.getmaxyx()
-        rows = m.roots_and_rows(now)
+        frame_time = frozen_at if paused else now
+        rows = m.roots_and_rows(frame_time, live_order=live_order)
         if prov_filter:
             rows = [r for r in rows if getattr(r[1], "provider", "codex") == prov_filter]
-        root_ids = [getattr(r[1], "id", None) for r in rows if r[0] == 0]
-        total_rows = len(root_ids)
-        if row_limit and total_rows > row_limit:
-            # spread the budget evenly so no provider disappears entirely
-            present = []
-            for r in rows:
-                if r[0] == 0:
-                    prov = getattr(r[1], "provider", "codex")
-                    if prov not in present:
-                        present.append(prov)
-            quota = max(1, row_limit // max(1, len(present)))
-            counts: dict[str, int] = {}
-            kept = []
-            skip = False
-            for item in rows:
-                if item[0] == 0:
-                    prov = getattr(item[1], "provider", "codex")
-                    counts[prov] = counts.get(prov, 0) + 1
-                    skip = counts[prov] > quota
-                if not skip:
-                    kept.append(item)
-            rows = kept
-        rows = apply_view(rows, filter_text, focus_id)
-        shown = visible_rows(rows, expand_all or bool(filter_text or focus_id), expand_ids)
-        if selected_id:
-            for pos, (_depth, cand, _prefix) in enumerate(shown):
-                if getattr(cand, "id", None) == selected_id:
-                    selected = pos
-                    break
-        if selected >= len(shown):
-            selected = max(0, len(shown) - 1)
+        summary_rows = apply_view(rows, filter_text, focus_id)
+        total_rows = sum(d == 0 for d, _, _ in summary_rows)
+        # Do not replace an open detail page with a different session when a
+        # new live root enters the budget.
+        rows = limit_roots(summary_rows, None if detail else row_limit, live_order)
+        if filter_text and filter_edit:
+            expand_all, expand_ids = True, set()
+        shown = visible_rows(rows, expand_all, expand_ids, child_limits)
+        positions = {row_id(s): pos for pos, (_, s, _) in enumerate(shown)}
+        # If a branch just closed, select the nearest ancestor still visible.
+        anchor = selected_id
+        parents = {row_id(s): s.parent for _, s, _ in rows}
+        if anchor and anchor not in positions and anchor.startswith("more:"):
+            anchor = anchor[len("more:"):]
+        # A new live sibling may push the selected agent past a page boundary.
+        # Keep its branch and the detail pane anchored to the same session.
+        if not expand_all and anchor in parents and anchor not in positions:
+            if reveal_child(rows, anchor, expand_ids, child_limits):
+                shown = visible_rows(rows, expand_all, expand_ids, child_limits)
+                positions = {row_id(s): pos for pos, (_, s, _) in enumerate(shown)}
+        while anchor not in positions and anchor in parents:
+            anchor = parents.pop(anchor)
+        selected = positions.get(anchor, max(0, min(selected, len(shown) - 1)))
+        selected_id = row_id(shown[selected][1]) if shown else None
+        if not stats and not detail:
+            # When browsing below the top, compensate for agents inserted
+            # above the cursor. At the top, let new live entries appear.
+            if list_scroll and list_anchor and selected_id == list_anchor[0]:
+                list_scroll += selected - list_anchor[1]
+            list_anchor = (selected_id, selected)
+        if not shown:
+            detail = False
         if flash and now > flash_until:
             flash = ""
         focus_name = ""
         if focus_id:
             focus_name = next((x.name() for x in m.sessions.values() if x.id == focus_id), focus_id[:8])
         lines, _, effective_scroll = render(
-            m, now, width, height, selected, rows, paused, interval, flash,
-            expand_all, expand_ids, frozen_at, detail, detail_scroll, stats, stats_scroll, stats_span,
-            row_limit, total_rows, prov_filter, filter_text, focus_name,
+            m, frame_time, width, height, selected, rows, paused, interval, flash,
+            expand_all, expand_ids, frozen_at, detail, detail_scroll, stats, stats_scrolls[activity], stats_span,
+            row_limit, total_rows, prov_filter, filter_text, focus_name, summary_rows,
+            day_cursor, day_drill, activity, shown=shown, child_limits=child_limits,
+            list_scroll=list_scroll,
         )
         if stats:
-            stats_scroll = effective_scroll
+            stats_scrolls[activity] = effective_scroll
         elif detail:
             detail_scroll = effective_scroll
+        else:
+            list_scroll = effective_scroll
 
         stdscr.erase()
         for y, line in enumerate(lines[: height - 1]):
@@ -5375,201 +6880,146 @@ def curses_main(stdscr, m: Monitor, interval: float) -> None:
         except curses.error:
             pass
 
-        ch = stdscr.getch()
-        if ch == -1:
+        key = _read_key(stdscr, None if paused else feed, interval)
+        if key is None:
             continue
-        last_key, last_key_ch = now, ch
-        # ---- inline text filter -----------------------------------------
+        ch = ord(key) if isinstance(key, str) else key
+        if ch == curses.KEY_RESIZE:
+            continue
         if filter_edit:
-            if ch in (10, 13):
+            if ch in (10, 13, 27, curses.KEY_ENTER):
                 filter_edit = False
-            elif ch == 27:
-                filter_edit = False
-                filter_text = ""
+                flash = ""
+                if ch == 27:
+                    filter_text = ""
             elif ch in (8, 127, curses.KEY_BACKSPACE):
                 filter_text = filter_text[:-1]
-            elif 32 <= ch < 127:
-                filter_text += chr(ch)
-            else:
-                filter_edit = False
-            selected = 0
-            stdscr.clear()
+            elif isinstance(key, str) and key.isprintable():
+                filter_text += key
+            if not filter_text and search_state is not None:
+                expand_all, expand_ids = search_state
+                if not filter_edit:
+                    search_state = None
+            selected, selected_id = 0, None
             continue
 
-        if ch in (ord("+"), ord("="), ord("-"), ord("_")) and not stats and not detail:
-            steps = list(ROW_STEPS)
-            current = row_limit if row_limit in steps else steps[-1]
-            idx = steps.index(current)
-            idx = min(len(steps) - 1, idx + 1) if ch in (ord("+"), ord("=")) else max(0, idx - 1)
-            row_limit = steps[idx]
-            save_ui_state(row_limit=row_limit)
-            flash = f"show {row_limit if row_limit < 10 ** 6 else 'all'} agents"
-            flash_until = time.time() + 2
-            stdscr.clear()
+        if ch in (ord("q"), 3):
+            return False
+        if ch == 27:
+            if stats:
+                stats = False
+            elif detail:
+                detail, detail_scroll = False, 0
+            else:
+                filter_text, focus_id, flash = "", None, ""
+                if search_state is not None:
+                    expand_all, expand_ids = search_state
+                    search_state = None
             continue
-        if ch in (ord("t"), ord("T")) and not stats and not detail:
+        if ch in (ord("s"), ord("S")):
+            stats = not stats
+            detail = False
+            continue
+        target = shown[selected][1] if shown else None
+        if not stats and isinstance(target, MoreChildren):
+            if ch in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT, ord("l"), ord("z")):
+                selected_id = tree_move(rows, shown, selected, "right", expand_all, expand_ids, child_limits)
+                continue
+            if ch in (ord("o"), ord("O")):
+                continue
+            if ch in (ord("d"), ord("D")):
+                selected_id = target.parent
+        if ch in (ord("d"), ord("D")) and not stats and shown:
+            detail, detail_scroll = not detail, 0
+            continue
+        if stats or detail:
+            pos = stats_scrolls[activity] if stats else detail_scroll
+            if detail and ch in (ord("["), ord("]")):
+                limit = child_limits.get(selected_id, CHILD_BATCH)
+                if ch == ord("["):
+                    child_limits[selected_id] = max(CHILD_BATCH, limit - CHILD_BATCH)
+                elif sum(s.parent == selected_id for _, s, _ in rows) > limit:
+                    child_limits[selected_id] = limit + CHILD_BATCH
+                continue
+            if stats and ch == 9:
+                activity = not activity
+                remember(stats_tab="activity" if activity else "spend")
+                pos = stats_scrolls[activity]
+            elif stats and ch in (ord("h"), ord("H"), curses.KEY_LEFT, curses.KEY_RIGHT):
+                direction = -1 if ch in (curses.KEY_LEFT, ord("H")) else 1
+                stats_span = spans[(spans.index(stats_span) + direction) % len(spans)]
+                remember(stats_span=stats_span)
+                day_cursor, day_drill = 0, False
+                stats_scrolls = {False: 0, True: 0}
+                pos = 0
+            elif stats and not activity and ch in (curses.KEY_UP, curses.KEY_DOWN, ord("["), ord("]")):
+                move = {curses.KEY_UP: -1, curses.KEY_DOWN: 1, ord("["): 7, ord("]"): -7}
+                day_cursor = max(0, min(stats_span // 24 - 1, day_cursor + move[ch]))
+                pos = max(0, 12 + day_cursor % 7 - (height - 4))
+            elif stats and not activity and ch in (10, 13, curses.KEY_ENTER):
+                day_drill = not day_drill
+                pos = 0
+            elif ch in (ord("j"), curses.KEY_DOWN):
+                pos += 1
+            elif ch in (ord("k"), curses.KEY_UP):
+                pos -= 1
+            elif ch in (curses.KEY_NPAGE, ord("J")):
+                pos += max(1, height - 5)
+            elif ch in (curses.KEY_PPAGE, ord("K")):
+                pos -= max(1, height - 5)
+            elif ch in (ord("g"), curses.KEY_HOME):
+                pos = 0
+            elif ch in (ord("G"), curses.KEY_END):
+                pos = 10 ** 6
+            if stats:
+                stats_scrolls[activity] = max(0, pos)
+            else:
+                detail_scroll = max(0, pos)
+            if stats or ch not in (10, 13, curses.KEY_ENTER):
+                continue
+
+        if ch in (ord("+"), ord("="), ord("-"), ord("_")):
+            direction = 1 if ch in (ord("+"), ord("=")) else -1
+            new_limit = step_limit(row_limit, total_rows, direction)
+            if new_limit != row_limit:
+                row_limit = new_limit
+                remember(row_limit=row_limit)
+            n = min(row_limit, total_rows)
+            flash = f"{n}/{total_rows} roots" + ("  ·  all shown" if n == total_rows else "  ·  + to show more")
+            flash_until = time.time() + 1.5
+            continue
+        if ch in (ord("t"), ord("T")):
             order = [""] + list(PROVIDER_ORDER)
-            try:
-                nxt = order[(order.index(prov_filter) + 1) % len(order)]
-            except ValueError:
-                nxt = ""
-            prov_filter = nxt
-            save_ui_state(prov_filter=prov_filter)
-            selected = 0
-            flash = "all providers" if not prov_filter else PROVIDER_LABEL.get(prov_filter, prov_filter)
+            prov_filter = order[(order.index(prov_filter) + 1) % len(order)] if prov_filter in order else ""
+            remember(prov_filter=prov_filter)
+            selected, selected_id, focus_id = 0, None, None
+            flash = PROVIDER_LABEL.get(prov_filter, "all providers")
             flash_until = time.time() + 2
-            stdscr.clear()
             continue
-        if ch == ord("/") and not stats and not detail:
-            filter_edit = True
-            filter_text = ""
-            stdscr.clear()
+        if ch == ord("/"):
+            if search_state is None:
+                search_state = expand_all, expand_ids.copy()
+            filter_edit, filter_text = True, ""
             continue
-        if ch in (ord("f"), ord("F")) and not stats and not detail:
+        if ch in (ord("f"), ord("F")):
+            if focus_id:
+                focus_id = None
+            elif shown:
+                root = next(s for d, s, _ in reversed(shown[:selected+1]) if d == 0)
+                focus_id = row_id(root)
+                if not is_open(root, expand_all, expand_ids):
+                    expand_ids.symmetric_difference_update({focus_id})
+            continue
+        if ch in (curses.KEY_RIGHT, ord("l"), curses.KEY_LEFT, ord("h"), ord("z")):
             if shown:
-                cur = shown[min(selected, len(shown) - 1)][1]
-                root = cur
-                guard = 0
-                while getattr(root, "parent", None) in m.by_id and guard < 20:
-                    root = m.by_id[root.parent]
-                    guard += 1
-                rid = getattr(root, "id", None)
-                focus_id = None if focus_id == rid else rid
-                selected = 0
-                flash = "focus off" if focus_id is None else f"focus {root.name()}"
-                flash_until = time.time() + 2
-            stdscr.clear()
-            continue
-        if ch in (curses.KEY_RIGHT, ord("l"), curses.KEY_LEFT, ord("h")):
-            if shown and not detail and not stats:
-                cur = shown[min(selected, len(shown) - 1)][1]
-                root = cur
-                guard = 0
-                while getattr(root, "parent", None) in m.by_id and guard < 20:
-                    root = m.by_id[root.parent]
-                    guard += 1
-                rid = getattr(root, "id", None)
-                if rid:
-                    if ch in (curses.KEY_RIGHT, ord("l")):
-                        expand_ids.add(rid)
-                        flash = f"opened {root.name()}"
-                    else:
-                        expand_ids.discard(rid)
-                        flash = f"closed {root.name()}"
-                    flash_until = time.time() + 2
-            stdscr.clear()
+                action = "right" if ch in (curses.KEY_RIGHT, ord("l")) else (
+                    "toggle" if ch == ord("z") else "left")
+                selected_id = tree_move(rows, shown, selected, action, expand_all, expand_ids, child_limits)
             continue
         if ch == ord("Z"):
             expand_all = not expand_all
             expand_ids.clear()
-            flash = "all subagents shown" if expand_all else "all subagents collapsed"
-            flash_until = time.time() + 2
-            selected = 0 if not shown else min(selected, len(visible_rows(rows, expand_all, expand_ids)) - 1)
-            stdscr.clear()
-            continue
-        if ch == ord("z"):
-            if shown:
-                current = shown[min(selected, len(shown) - 1)][1]
-                root = current
-                seen_ids: set[str] = set()
-                while getattr(root, "parent", None) in m.by_id and root.parent not in seen_ids:
-                    seen_ids.add(root.parent)
-                    root = m.by_id[root.parent]
-                rid = getattr(root, "id", None)
-                if rid:
-                    if rid in expand_ids:
-                        expand_ids.discard(rid)
-                        flash = f"collapsed {root.name()}"
-                    else:
-                        expand_ids.add(rid)
-                        flash = f"expanded {root.name()}"
-                    flash_until = time.time() + 2
-                    fresh = visible_rows(rows, expand_all, expand_ids)
-                    for pos, (depth, cand, _p) in enumerate(fresh):
-                        if depth == 0 and getattr(cand, "id", None) == rid:
-                            selected = pos
-                            break
-                    selected = max(0, min(selected, len(fresh) - 1))
-            stdscr.clear()
-            continue
-        if ch in (ord("q"), 3):
-            return
-        if ch == 27:
-            if filter_text or focus_id or filter_edit:
-                filter_text = ""
-                focus_id = None
-                filter_edit = False
-                selected = 0
-                stdscr.clear()
-                continue
-            if stats:
-                stats = False
-                stats_scroll = 0
-                stdscr.clear()
-                continue
-            if detail:
-                detail = False
-                detail_scroll = 0
-                stdscr.clear()
-                continue
-            continue
-        if ch in (ord("s"), ord("S")):
-            stats = not stats
-            stats_scroll = 0
-            if stats:
-                detail = False
-            stdscr.clear()
-            continue
-        if stats:
-            if ch in (ord("h"), ord("H")):
-                idx = (spans.index(stats_span) + 1) % len(spans) if stats_span in spans else 0
-                stats_span = spans[idx]
-                save_ui_state(stats_span=stats_span)
-                stats_scroll = 0
-                stdscr.clear()
-            elif ch in (ord("j"), curses.KEY_DOWN):
-                stats_scroll += 1
-                stdscr.clear()
-            elif ch in (ord("k"), curses.KEY_UP):
-                stats_scroll = max(0, stats_scroll - 1)
-                stdscr.clear()
-            elif ch in (curses.KEY_NPAGE,):
-                stats_scroll += 10
-                stdscr.clear()
-            elif ch in (curses.KEY_PPAGE,):
-                stats_scroll = max(0, stats_scroll - 10)
-                stdscr.clear()
-            elif ch == ord("g"):
-                stats_scroll = 0
-                stdscr.clear()
-            elif ch in (ord("G"), curses.KEY_END):
-                stats_scroll = 10 ** 6
-                stdscr.clear()
-            continue
-        if ch in (ord("d"), ord("D")):
-            detail = not detail
-            detail_scroll = 0
-            stdscr.clear()
-            continue
-        if detail:
-            if ch in (ord("j"), curses.KEY_DOWN):
-                detail_scroll += 1
-                stdscr.clear()
-            elif ch in (ord("k"), curses.KEY_UP):
-                detail_scroll = max(0, detail_scroll - 1)
-                stdscr.clear()
-            elif ch in (curses.KEY_NPAGE, ord("J")):
-                detail_scroll += 10
-                stdscr.clear()
-            elif ch in (curses.KEY_PPAGE, ord("K")):
-                detail_scroll = max(0, detail_scroll - 10)
-                stdscr.clear()
-            elif ch == ord("g"):
-                detail_scroll = 0
-                stdscr.clear()
-            elif ch in (ord("G"), curses.KEY_END):
-                detail_scroll = 10 ** 6
-                stdscr.clear()
+            child_limits.clear()
             continue
         if ch in (ord("o"), ord("O")):
             if shown:
@@ -5587,7 +7037,7 @@ def curses_main(stdscr, m: Monitor, interval: float) -> None:
                     if err or not opened:
                         flash, flash_until = f"resume failed: {err or 'unknown error'}", time.time() + 6
                     else:
-                        show_hint(client, f"codex-agents -> resumed {opened}")
+                        show_hint(client, f"agent-monitor -> resumed {opened}")
                         focus_pane(opened, client)
                         stdscr.clear()
                         curses.doupdate()
@@ -5631,7 +7081,7 @@ def curses_main(stdscr, m: Monitor, interval: float) -> None:
                     prefix = tmux_prefix()
                     show_hint(
                         client,
-                        f"codex-agents -> resumed {opened}   return: {prefix} then Shift-Tab (switch-client -l)",
+                        f"agent-monitor -> resumed {opened}   return: {prefix} then Shift-Tab (switch-client -l)",
                     )
                     switch_err = focus_pane(opened, client)
                     if switch_err:
@@ -5648,7 +7098,7 @@ def curses_main(stdscr, m: Monitor, interval: float) -> None:
                     prefix = tmux_prefix()
                     show_hint(
                         client,
-                        f"codex-agents -> {pane}   return: {prefix} then Shift-Tab (switch-client -l)   or {prefix} s",
+                        f"agent-monitor -> {pane}   return: {prefix} then Shift-Tab (switch-client -l)   or {prefix} s",
                     )
                 stdscr.clear()
                 curses.doupdate()
@@ -5661,22 +7111,21 @@ def curses_main(stdscr, m: Monitor, interval: float) -> None:
             selected = min(selected + 1, max(0, len(shown) - 1))
         elif ch in (ord("k"), curses.KEY_UP):
             selected = max(selected - 1, 0)
-        elif ch == ord("g"):
+        elif ch in (ord("g"), curses.KEY_HOME):
             selected = 0
         elif ch in (ord("G"), curses.KEY_END):
             selected = max(0, len(shown) - 1)
         elif ch in (ord("r"), ord("R")):
-            m.poll(time.time())
-            m.probe.force()
-            m.rec_probe.force()
-            last_poll = time.time()
+            live_order.clear()
+            if feed is not None:
+                feed.request(force=True)
             if paused:
                 paused = False
                 frozen_at = 0.0
                 flash, flash_until = "resumed", time.time() + 2
         elif ch == ord("p"):
-            m.processes.refresh()
-            last_proc = time.time()
+            if feed is not None:
+                feed.request(processes=True)
         elif ch == ord(" "):
             paused = not paused
             if paused:
@@ -5686,7 +7135,7 @@ def curses_main(stdscr, m: Monitor, interval: float) -> None:
                 frozen_at = 0.0
                 flash, flash_until = "resumed", time.time() + 2
         if shown and not stats and not detail:
-            selected_id = getattr(shown[min(selected, len(shown) - 1)][1], "id", None)
+            selected_id = row_id(shown[min(selected, len(shown) - 1)][1])
 
 
 # --------------------------------------------------------------------------- update
@@ -5696,7 +7145,7 @@ UPDATE_URL = "https://raw.githubusercontent.com/Edgarrrrrr/agent-monitor/main/ag
 UPDATE_EVERY = 6 * 3600
 # Bumped on every change to this file (the sync helper sets it): a fetched copy
 # with a lower BUILD is a stale CDN/API answer and must not be installed.
-BUILD = 20261221230119
+BUILD = 20261225080717
 _UPDATE_READY = ""  # content stamp of a freshly installed version, awaiting restart
 
 
@@ -5808,7 +7257,7 @@ def update_worker() -> None:
 
 
 def main() -> int:
-    global G
+    global G, UI_LANG
     ap = argparse.ArgumentParser(
         description="Live terminal dashboard for local AI coding agents (Codex, Antigravity, ReClaude)"
     )
@@ -5818,7 +7267,8 @@ def main() -> int:
     ap.add_argument("--interval", type=float, default=1.5, help="refresh seconds (default 1.5)")
     ap.add_argument("--width", type=int, default=0, help="width for --once (default 150)")
     ap.add_argument("--height", type=int, default=0, help="height for --once (default 46)")
-    ap.add_argument("--ascii", action="store_true", help="force ASCII glyphs")
+    ap.add_argument("--ascii", action="store_true", help="force ASCII glyphs and English labels")
+    ap.add_argument("--lang", choices=("en", "zh"), help="dashboard language (default: English, Chinese in zh locales)")
     ap.add_argument("--settle", type=float, default=0.0, help="extra seconds to wait before --once snapshot")
     ap.add_argument("--update", action="store_true", help="fetch the latest version from GitHub and replace this script")
     args = ap.parse_args()
@@ -5829,22 +7279,25 @@ def main() -> int:
         return 0 if status in ("same", "updated") else 1
 
     G = Glyphs(not args.ascii and detect_unicode(sys.stdout))
+    locale = os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG", "")
+    UI_LANG = args.lang or ("zh" if locale.lower().startswith("zh") else "en")
 
-    ui = load_ui_state()
     window_min = args.window if args.window is not None else 10080.0
-    m = Monitor(window_min, max_new=10_000 if (args.once or args.json) else 6)
-    now = time.time()
-    m.poll(now)
-    if args.settle:
+    m = Monitor(window_min, interactive=not (args.once or args.json))
+    if args.once or args.json:
+        m.poll(time.time())
         deadline = time.time() + args.settle
         while time.time() < deadline:
             time.sleep(0.5)
             m.poll(time.time())
-    if args.once or args.json:
         if args.json:
+            now = time.time()
             rows = m.roots_and_rows(now)
+            tree = subtree_totals(rows, now)
             payload = []
             for depth, s, _ in rows:
+                family = tree[row_id(s)]
+                own = session_cost(s)
                 payload.append(
                     {
                         "id": s.id,
@@ -5854,16 +7307,23 @@ def main() -> int:
                         "agent_path": s.agent_path,
                         "cwd": s.cwd,
                         "model": s.model,
+                        "parent_model_estimate": getattr(s, "parent_estimate", None),
                         "effort": s.effort,
                         "running": s.running,
                         "state": s.status(time.time())[2],
                         "ctx_pct": s.ctx_pct(),
                         "tokens": s.totals,
-                        "cost_usd": None if session_cost(s) is None else round(session_cost(s), 4),
-                        "tok_per_s": s.window_tps(),
+                        "cost_usd": None if own is None else round(own, 4),
+                        "cost_partial": cost_incomplete(s),
+                        "tok_per_s": safe_tps(s, now),
+                        "tree_agents": family.count,
+                        "tree_cost_usd": None if family.usd is None else round(family.usd, 4),
+                        "tree_cost_partial": family.partial,
+                        "tree_tok_per_s": family.tps,
                         "step_tok_per_s": s.step_tps,
                         "last_turn": s.last_turn,
-                        "subagents": s.subs,
+                        "subagents": {sid: info for sid, info in s.subs.items()
+                                      if not is_auto_review(m.by_id.get(sid))},
                         "pane": m.processes.get(s.id).get("pane"),
                         "path": s.path,
                     }
@@ -5873,15 +7333,27 @@ def main() -> int:
             print(text_snapshot(m, args.width or 150, args.height or 46, time.time()))
         return 0
 
+    if not os.environ.get("AGENT_MONITOR_NO_UPDATE"):
+        threading.Thread(target=update_worker, name="update", daemon=True).start()
+    feed = MonitorFeed(m, args.interval)
+    restart = False
     try:
-        curses.wrapper(curses_main, m, args.interval)
+        restart = curses.wrapper(curses_main, feed.current, args.interval, feed)
     except KeyboardInterrupt:
         pass
     except curses.error as exc:
         print(f"curses error: {exc}", file=sys.stderr)
         return 1
     finally:
-        m.history.save(force=True)
+        # Only the collector owns the writable history. Drain it before exec.
+        feed.close()
+    if restart:
+        try:
+            with open(os.path.join(os.path.dirname(HISTORY_PATH), "update.log"), "a", encoding="utf-8") as fh:
+                fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} updated to {_UPDATE_READY}, restarting\n")
+        except OSError:
+            pass
+        os.execv(sys.executable, [sys.executable] + sys.argv)
     return 0
 
 
