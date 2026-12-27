@@ -6745,6 +6745,28 @@ def _read_key(stdscr, feed, interval):
                 return None
 
 
+def _dashboard_key(stdscr, feed, interval, pending):
+    """Discard terminal focus reports without consuming an ordinary Esc or its next key."""
+    key = pending.popleft() if pending else _read_key(stdscr, feed, interval)
+    if key != "\x1b":
+        return key
+    # With keypad mode on, curses has already buffered an unrecognized CSI
+    # sequence when it returns Esc. A lone Esc must not wait a second time.
+    stdscr.timeout(0)
+    try:
+        if not pending:
+            pending.append(stdscr.get_wch())
+        if pending[0] == "[":
+            if len(pending) == 1:
+                pending.append(stdscr.get_wch())
+            if pending[1] in ("I", "O"):
+                pending.clear()
+                return None
+    except curses.error:
+        pass
+    return key
+
+
 def curses_main(stdscr, m: Monitor, interval: float, feed=None) -> bool:
     """Return True to restart after a background update."""
     try:
@@ -6785,7 +6807,10 @@ def curses_main(stdscr, m: Monitor, interval: float, feed=None) -> bool:
     filter_text = ""
     filter_edit = False
     focus_id: str | None = None
+    # No anchor means follow the first row, even as the initial scan fills
+    # the list. Only explicit navigation or inspection should track an ID.
     selected_id: str | None = None
+    pending_keys = deque()
     spans = [24, 168, 720, 2160]
     stats_span = int(ui_state.get("stats_span", 168))
     if stats_span not in spans:
@@ -6833,8 +6858,10 @@ def curses_main(stdscr, m: Monitor, interval: float, feed=None) -> bool:
                 positions = {row_id(s): pos for pos, (_, s, _) in enumerate(shown)}
         while anchor not in positions and anchor in parents:
             anchor = parents.pop(anchor)
-        selected = positions.get(anchor, max(0, min(selected, len(shown) - 1)))
-        selected_id = row_id(shown[selected][1]) if shown else None
+        # A session can leave the root budget during a refresh. Reusing its
+        # old index would silently select another agent at the bottom.
+        selected_id = anchor if anchor in positions else None
+        selected = positions.get(selected_id, 0)
         if not stats and not detail:
             # When browsing below the top, compensate for agents inserted
             # above the cursor. At the top, let new live entries appear.
@@ -6880,7 +6907,7 @@ def curses_main(stdscr, m: Monitor, interval: float, feed=None) -> bool:
         except curses.error:
             pass
 
-        key = _read_key(stdscr, None if paused else feed, interval)
+        key = _dashboard_key(stdscr, None if paused else feed, interval, pending_keys)
         if key is None:
             continue
         ch = ord(key) if isinstance(key, str) else key
@@ -6927,9 +6954,8 @@ def curses_main(stdscr, m: Monitor, interval: float, feed=None) -> bool:
                 continue
             if ch in (ord("o"), ord("O")):
                 continue
-            if ch in (ord("d"), ord("D")):
-                selected_id = target.parent
         if ch in (ord("d"), ord("D")) and not stats and shown:
+            selected_id = target.parent if isinstance(target, MoreChildren) else row_id(target)
             detail, detail_scroll = not detail, 0
             continue
         if stats or detail:
@@ -7103,6 +7129,28 @@ def curses_main(stdscr, m: Monitor, interval: float, feed=None) -> bool:
                 stdscr.clear()
                 curses.doupdate()
             continue
+        if ch in (ord("r"), ord("R")):
+            live_order.clear()
+            if feed is not None:
+                feed.request(force=True)
+            if paused:
+                paused = False
+                frozen_at = 0.0
+                flash, flash_until = "resumed", time.time() + 2
+            continue
+        if ch == ord("p"):
+            if feed is not None:
+                feed.request(processes=True)
+            continue
+        if ch == ord(" "):
+            paused = not paused
+            if paused:
+                frozen_at = time.time()
+                flash, flash_until = "paused - data frozen, space resumes", time.time() + 3
+            else:
+                frozen_at = 0.0
+                flash, flash_until = "resumed", time.time() + 2
+            continue
         if ch in (curses.KEY_NPAGE, ord("J")):
             selected = min(selected + 10, max(0, len(shown) - 1))
         elif ch in (curses.KEY_PPAGE, ord("K")):
@@ -7115,27 +7163,9 @@ def curses_main(stdscr, m: Monitor, interval: float, feed=None) -> bool:
             selected = 0
         elif ch in (ord("G"), curses.KEY_END):
             selected = max(0, len(shown) - 1)
-        elif ch in (ord("r"), ord("R")):
-            live_order.clear()
-            if feed is not None:
-                feed.request(force=True)
-            if paused:
-                paused = False
-                frozen_at = 0.0
-                flash, flash_until = "resumed", time.time() + 2
-        elif ch == ord("p"):
-            if feed is not None:
-                feed.request(processes=True)
-        elif ch == ord(" "):
-            paused = not paused
-            if paused:
-                frozen_at = time.time()
-                flash, flash_until = "paused - data frozen, space resumes", time.time() + 3
-            else:
-                frozen_at = 0.0
-                flash, flash_until = "resumed", time.time() + 2
-        if shown and not stats and not detail:
-            selected_id = row_id(shown[min(selected, len(shown) - 1)][1])
+        else:
+            continue
+        selected_id = row_id(shown[selected][1]) if selected else None
 
 
 # --------------------------------------------------------------------------- update
@@ -7145,7 +7175,7 @@ UPDATE_URL = "https://raw.githubusercontent.com/Edgarrrrrr/agent-monitor/main/ag
 UPDATE_EVERY = 6 * 3600
 # Bumped on every change to this file (the sync helper sets it): a fetched copy
 # with a lower BUILD is a stale CDN/API answer and must not be installed.
-BUILD = 20261225080717
+BUILD = 20261227114719
 _UPDATE_READY = ""  # content stamp of a freshly installed version, awaiting restart
 
 

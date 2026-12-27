@@ -81,6 +81,8 @@ Each row shows the agent's name or working directory, state, model and reasoning
 | `5/12` | Five of twelve direct children are visible. |
 | `…` / `-` in tok/s | Running without a recent sample / no live rate. |
 
+The highlight follows the top row by default. Move down, open a branch or inspect details to follow a specific agent across refreshes. Press `g` or `Home`, or move back up to the first row, to follow the top again. If the selected agent leaves the list, the highlight returns to the top.
+
 Press `→` to open a branch. The first five direct children appear, active branches first. Move down to **Show more** and press `Enter` or `→` for five more. The cursor moves to the first newly visible child. Collapsing the branch resets the page. Search and `Z` can reveal the full tree. Use `+` and `-` to change the root count independently. Header totals include hidden descendants and matching trees beyond the row limit.
 
 The **activity strip** below the list covers the last ten minutes for the selected agent. Read it from left to right, with the newest events on the right. `░` marks thinking, `█` a tool call, `▓` a message, `▚` subagent activity and `─` a gap in the log. On a collapsed row, descendants fill gaps in the agent's own timeline. Expand the row to isolate its own activity. Taller terminals also show a preview with session details below the list. Press `d` to inspect the timeline, recent events, prompts, tool output and token costs.

@@ -101,6 +101,106 @@ class ListStabilityTest(unittest.TestCase):
         self.assertEqual(frames[1][0], "10")
         self.assertEqual(frames[1], frames[2])
 
+    def selections(self, keys, limit=8):
+        frames = []
+
+        def draw(*args, **kwargs):
+            shown = kwargs["shown"]
+            frames.append((args[4], shown[args[4]][1].id if shown else None))
+            return [], len(shown), 0
+
+        self.navigate(keys, draw, limit)
+        return frames
+
+    def test_default_follows_top_when_first_agent_goes_idle(self):
+        first = self.add("first", 1)
+        for i in range(1, 80):
+            self.add(str(i), i + 1)
+
+        def keys():
+            yield app.curses.KEY_RESIZE
+            first.running = False
+            yield None
+            yield "r"
+            self.add("new", -1)
+            yield None
+            yield "q"
+
+        self.assertEqual(self.selections(keys(), 80),
+                         [(0, "first"), (0, "first"), (0, "1"), (0, "1"), (0, "new")])
+
+    def test_past_the_budget_the_cursor_releases_the_missing_session(self):
+        self.add("a", 1)
+        self.add("b", 2)
+
+        def keys():
+            yield "j"
+            self.add("c", -1)
+            yield None
+            self.add("d", -2)
+            yield None
+            yield "q"
+
+        self.assertEqual(self.selections(keys(), 2), [(0, "a"), (1, "b"), (0, "c"), (0, "d")])
+
+    def test_home_and_up_to_first_row_resume_following_after_navigation(self):
+        for key in ("g", "k", app.curses.KEY_HOME, app.curses.KEY_UP):
+            with self.subTest(key=key):
+                self.m.sessions.clear()
+                self.add("a", 1)
+                self.add("b", 2)
+
+                def keys():
+                    yield "j"
+                    yield key
+                    self.add("new", -1)
+                    yield None
+                    yield "q"
+
+                self.assertEqual(self.selections(keys()), [(0, "a"), (1, "b"), (0, "a"), (0, "new")])
+
+    def test_first_row_detail_and_tree_expansion_are_explicit_selections(self):
+        for key in ("d", "l"):
+            with self.subTest(key=key):
+                self.m.sessions.clear()
+                self.add("parent", 1)
+                self.add("child", 2, "parent")
+
+                def keys():
+                    yield key
+                    self.add("new", -1)
+                    yield None
+                    yield "q"
+
+                self.assertEqual(self.selections(keys()), [(0, "parent"), (0, "parent"), (1, "parent")])
+
+    def test_focus_reports_do_not_dispatch_escape_or_resume(self):
+        self.add("a", 1, running=False)
+        self.m.by_id = self.m.sessions
+        self.m.pane_for = Mock(return_value=None)
+        screen = Mock()
+        screen.getmaxyx.return_value = (30, 120)
+        screen.get_wch.side_effect = list("d\x1b[O\x1b[Iq")
+        with (patch.object(app, "init_attrs", return_value={}),
+              patch.object(app.curses, "set_escdelay"), patch.object(app.curses, "curs_set"),
+              patch.object(app, "load_ui_state", return_value={}),
+              patch.object(app.time, "time", return_value=NOW),
+              patch.object(app, "own_client"), patch.object(app, "spawn_resume", return_value=("", "")) as resume,
+              patch.object(app, "render", return_value=([], 1, 0)) as render):
+            app.curses_main(screen, self.m, 1.5)
+        resume.assert_not_called()
+        self.assertTrue(render.call_args.args[12])
+
+    def test_real_escape_and_following_keys_are_preserved(self):
+        for sequence in (["\x1b", "j"], ["\x1b", "[", "]"], ["\x1b", app.curses.KEY_UP],
+                         ["\x1b", "\x1b", "测"], ["\x1b"]):
+            with self.subTest(sequence=sequence):
+                screen = Mock()
+                screen.get_wch.side_effect = [*sequence, app.curses.error()]
+                pending = app.deque()
+                inputs = [app._dashboard_key(screen, None, 1, pending) for _ in sequence]
+                self.assertEqual(inputs, sequence)
+
     def navigate(self, keys, draw, limit):
         screen = Mock()
         screen.getmaxyx.return_value = (30, 120)
